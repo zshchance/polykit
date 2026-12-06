@@ -65,7 +65,7 @@ export function getResolution(id: string | undefined): Resolution {
 
 // ─────────────────────────── 音频可视化 ───────────────────────────
 
-export type VisualizerId = 'bars' | 'mirror' | 'circle' | 'wave';
+export type VisualizerId = 'bars' | 'mirror' | 'circle' | 'wave' | 'meteors';
 
 /**
  * 可视化选择：内置样式 id，或自定义频谱样式 id（cviz: 前缀，本体存
@@ -84,6 +84,11 @@ export const VISUALIZERS: Visualizer[] = [
   { id: 'mirror', label: '镜像频谱', hint: '中轴上下对称的频谱条' },
   { id: 'circle', label: '环形频谱', hint: '环绕专辑封面的放射状频谱' },
   { id: 'wave', label: '声波曲线', hint: '平滑起伏的实时波形线' },
+  {
+    id: 'meteors',
+    label: '流星雨',
+    hint: '流星踩着鼓点划过夜空，拖尾即频谱；随音乐加减速、抖动',
+  },
 ];
 
 const DEFAULT_VISUALIZER: VisualizerId = 'bars';
@@ -98,6 +103,124 @@ export function normalizeVisualizer(id: unknown): VisualizerSelection {
 /** 判断是否自定义频谱样式 id（cviz: 前缀）；兼作 VisualizerSelection 的类型收窄 */
 export function isCustomVisualizerId(id: string): id is `cviz:${string}` {
   return id.startsWith('cviz:');
+}
+
+/** 是否场景型频谱（流星雨）：自带背景与元素素材，取代底部条形频谱 */
+export function isSceneVisualizer(id: unknown): boolean {
+  return id === 'meteors';
+}
+
+// ─────────────────────────── 场景素材（流星雨） ───────────────────────────
+
+/**
+ * 场景型频谱的素材引用：内置素材（随工具打包）或本机素材库（svimg: 前缀，
+ * 图片本体存 IndexedDB，这里只记 id——换浏览器 / 清缓存后自动回退，不丢设置）。
+ */
+export type SceneImageRef = { kind: 'builtin'; id: string } | { kind: 'asset'; id: string };
+
+/** 元素贴图的摆放位置 */
+export type SceneAnchorId = 'tl' | 'tr' | 'l' | 'r' | 'bl' | 'br' | 'cover';
+
+export const SCENE_ANCHORS: { id: SceneAnchorId; label: string }[] = [
+  { id: 'tl', label: '左上' },
+  { id: 'tr', label: '右上' },
+  { id: 'l', label: '左侧' },
+  { id: 'r', label: '右侧' },
+  { id: 'bl', label: '左下' },
+  { id: 'br', label: '右下' },
+  { id: 'cover', label: '铺满' },
+];
+
+/** 场景元素：一张贴图 + 摆放位置（数组顺序 = 叠放顺序） */
+export type SceneElement = SceneImageRef & { anchor: SceneAnchorId };
+
+/**
+ * 流星雨场景参数。渲染是纯时间函数：流星何时诞生、走到哪、拖多长，都由
+ * 「离线音频特征 + 这些参数」决定——预览 / 导出 / 拖动进度条逐帧一致。
+ */
+export interface SceneOptions {
+  /** 场景背景；null = 程序化天空（顶部「背景图」选了文件时优先用它） */
+  background: SceneImageRef | null;
+  /** 元素贴图（云 / 星芒 / 光雾等） */
+  elements: SceneElement[];
+  /** 流星密度 0.2-2.5：越大越多流星踩鼓点出现 */
+  density: number;
+  /** 尾迹长度 0.3-2.5 */
+  trail: number;
+  /** 频谱联动 0-1：拖尾粗细随各频段起伏的幅度 */
+  spectrum: number;
+  /** 随节拍抖动 0-1：高频越强拖尾颤动越明显 */
+  jitter: number;
+  /** 发光强度 0-1.5 */
+  glow: number;
+  /** 速度感应 0-1：音乐能量对流星速度的影响（加减速） */
+  speed: number;
+}
+
+export const DEFAULT_SCENE: SceneOptions = {
+  background: { kind: 'builtin', id: 'starry-dusk' },
+  elements: [
+    { kind: 'builtin', id: 'cloud-bank', anchor: 'tl' },
+    { kind: 'builtin', id: 'cloud-tower', anchor: 'r' },
+  ],
+  density: 1,
+  trail: 1,
+  spectrum: 0.7,
+  jitter: 0.6,
+  glow: 1,
+  speed: 0.8,
+};
+
+const ASSET_ID_RE = /^svimg:[a-z0-9]{4,32}$/;
+const BUILTIN_ID_RE = /^[a-z0-9][a-z0-9-]{1,39}$/;
+
+/** 校验素材引用：内置 id 或本机素材库 id，其余返回 null */
+export function normalizeSceneImageRef(v: unknown): SceneImageRef | null {
+  if (!v || typeof v !== 'object') return null;
+  const o = v as Record<string, unknown>;
+  if (o.kind === 'builtin' && typeof o.id === 'string' && BUILTIN_ID_RE.test(o.id)) {
+    return { kind: 'builtin', id: o.id };
+  }
+  if (o.kind === 'asset' && typeof o.id === 'string' && ASSET_ID_RE.test(o.id)) {
+    return { kind: 'asset', id: o.id };
+  }
+  return null;
+}
+
+const SCENE_ANCHOR_IDS: readonly string[] = SCENE_ANCHORS.map((a) => a.id);
+
+/** 逐字段归一化场景参数（坏字段回退默认值，不因一个字段丢掉整套设置） */
+export function normalizeScene(v: unknown): SceneOptions {
+  const d = DEFAULT_SCENE;
+  if (!v || typeof v !== 'object' || Array.isArray(v))
+    return { ...d, elements: d.elements.map((e) => ({ ...e })) };
+  const o = v as Record<string, unknown>;
+  const elements: SceneElement[] = [];
+  if (Array.isArray(o.elements)) {
+    for (const raw of o.elements.slice(0, 8)) {
+      const ref = normalizeSceneImageRef(raw);
+      if (!ref) continue;
+      const er = raw as Record<string, unknown>;
+      elements.push({
+        ...ref,
+        anchor:
+          typeof er.anchor === 'string' && SCENE_ANCHOR_IDS.includes(er.anchor)
+            ? (er.anchor as SceneAnchorId)
+            : 'tl',
+      });
+    }
+  }
+  const background = o.background === null ? null : normalizeSceneImageRef(o.background);
+  return {
+    background,
+    elements,
+    density: clampNum(o.density, 0.2, 2.5, d.density),
+    trail: clampNum(o.trail, 0.3, 2.5, d.trail),
+    spectrum: clampNum(o.spectrum, 0, 1, d.spectrum),
+    jitter: clampNum(o.jitter, 0, 1, d.jitter),
+    glow: clampNum(o.glow, 0, 1.5, d.glow),
+    speed: clampNum(o.speed, 0, 1, d.speed),
+  };
 }
 
 // ─────────────────────────── 歌词滚动模式 ───────────────────────────
@@ -677,6 +800,10 @@ export interface SongVideoOptions {
   coverDur: number;
   /** 专辑封面是否旋转（唱片效果） */
   coverSpin: boolean;
+  /** 是否在画面中央显示专辑封面圆盘（关闭后歌词自动上移补位） */
+  showDisc: boolean;
+  /** 流星雨场景的素材与参数（visualizer 为 meteors 时生效） */
+  scene: SceneOptions;
   /** 发行者署名（显示在画面角落；空=不显示） */
   publisher: string;
   /** 是否在片尾显示字幕 */
@@ -735,6 +862,8 @@ export const DEFAULT_OPTIONS: SongVideoOptions = {
   coverStyle: 'center',
   coverDur: 3,
   coverSpin: true,
+  showDisc: true,
+  scene: DEFAULT_SCENE,
   publisher: '',
   endRollEnabled: false,
   endRollMode: 'roll',

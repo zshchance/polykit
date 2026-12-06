@@ -10,21 +10,29 @@
  *   - 频谱数据（bands 频域 / wave 时域）由播放侧从 AnalyserNode 读取后传入，
  *     本模块不接触 AudioContext；传 null 时按静音绘制（开场段/无音频静态帧）。
  *
+ * 场景型频谱（流星雨）额外使用两层：背景层里铺天空图（drawSceneSky，同样满幅），
+ * 内容层里画元素贴图 / 星空 / 流星（drawMeteorScene，随内容层淡入淡出）。
+ *
  * 开场/结尾动画只作用于「内容层」（封面/标题/可视化/歌词/进度条/署名），
- * 背景层（渐变+背景图）始终满幅，避免变换露边。
+ * 背景层（渐变+背景图/天空图）始终满幅，避免变换露边。
  */
 
+import { createFeatureQuery, type AudioFeatureQuery, type AudioFeatures } from './audio-features';
 import { findLyricIndex, type LyricLine } from './lyrics';
 import {
+  THEMES,
   isCustomVisualizerId,
+  isSceneVisualizer,
   type Aspect,
   type ProgressTrailId,
+  type SceneAnchorId,
   SongVideoOptions,
   Theme,
   Timeline,
   VisualizerId,
 } from './options';
 import { frameIndexAt } from './progress-gif';
+import { drawMeteorScene, drawSceneSky, type MeteorSceneFrame } from './meteor-scene';
 
 // ─────────────────────────── 输入类型 ───────────────────────────
 
@@ -47,8 +55,10 @@ export interface CustomVisualizerFrame {
   dur: number;
   /** 当前渲染主题（颜色只能取自这里） */
   theme: Theme;
-  /** 专辑封面黑胶盘几何（圆心 + 半径，构图参考） */
-  layout: { coverCx: number; coverCy: number; coverR: number };
+  /** 专辑封面黑胶盘几何（圆心 + 半径，构图参考）；disc=false 表示唱片已隐藏 */
+  layout: { coverCx: number; coverCy: number; coverR: number; disc: boolean };
+  /** 离线音频特征查询（整首歌的确定性节拍 / 能量时间线；未就绪时为待机版本） */
+  fx: AudioFeatureQuery;
 }
 
 /**
@@ -117,6 +127,22 @@ export interface CustomActorFrame {
 /** 自定义角色绘制函数：返回 false 表示本会话已放弃（抛错/连续超帧） */
 export type CustomActorDraw = (frame: CustomActorFrame) => boolean;
 
+/**
+ * 场景型频谱（流星雨）已解析的素材：背景一张 + 元素若干（顺序与 opts.scene.elements 一致）。
+ * blend: normal = 自带透明通道正常叠加；add = 深色底发光图按加色叠加。
+ */
+export interface SceneImages {
+  background: ImageAsset | null;
+  /** 与 opts.scene.elements 同序；载入失败的元素不进列表（anchor 随身携带，不靠下标配对） */
+  elements: Array<{
+    img: CanvasImageSource;
+    w: number;
+    h: number;
+    blend: 'normal' | 'add';
+    anchor: SceneAnchorId;
+  }>;
+}
+
 /** 已加载的图片资源（img 为可直接 drawImage 的来源） */
 export interface ImageAsset {
   img: CanvasImageSource;
@@ -150,6 +176,15 @@ export interface RenderInput {
    * 缺失（已被删除/编译失败）时回退条形频谱）。
    */
   customVisualizer?: CustomVisualizerDraw | null;
+  /**
+   * 场景素材（opts.visualizer 为 meteors 时由调用方按 opts.scene 解析注入；
+   * 缺失时流星雨退化为「无贴图、纯程序星空 + 流星」，不会中断）。
+   */
+  scene?: SceneImages | null;
+  /** 离线音频特征（选歌后异步分析；null = 尚未就绪，场景与 AI 频谱按待机律动绘制） */
+  features?: AudioFeatures | null;
+  /** 给自定义频谱代码用的特征查询对象（一般由 features 创建并缓存，避免每帧重建） */
+  fx?: AudioFeatureQuery | null;
 }
 
 // ─────────────────────────── 频谱分组 ───────────────────────────
@@ -307,28 +342,58 @@ interface Layout {
   coverCx: number;
   coverCy: number;
   coverR: number;
+  /** 唱片是否显示（隐藏时几何仍保留给环形频谱 / AI 代码当构图参考，歌词改用它补位） */
+  disc: boolean;
 }
 
-function layoutOf(W: number, H: number, S: number): Layout {
+function layoutOf(W: number, H: number, S: number, disc: boolean): Layout {
   const isPortrait = H > W;
   return {
     coverCx: W / 2,
     coverCy: H * (isPortrait ? 0.3 : 0.36),
     coverR: S * (isPortrait ? 0.24 : 0.17),
+    disc,
   };
 }
+
+/** 没有离线特征时给 AI 频谱代码的待机查询（纯函数，可全局共享） */
+const NEUTRAL_FX = createFeatureQuery(null);
+
+/** 流星雨场景帧参数（每帧复用，避免分配） */
+const meteorFrame: MeteorSceneFrame = {
+  W: 1,
+  H: 1,
+  S: 1,
+  tc: 0,
+  audioStart: Infinity,
+  features: null,
+  scene: {
+    background: null,
+    elements: [],
+    density: 1,
+    trail: 1,
+    spectrum: 0.7,
+    jitter: 0.6,
+    glow: 1,
+    speed: 0.8,
+  },
+  images: null,
+  theme: THEMES[0]!,
+};
 
 export function drawFrame(
   ctx: CanvasRenderingContext2D,
   W: number,
   H: number,
-  input: RenderInput,
+  src: RenderInput,
   t: number,
   dt: number,
   bands: Uint8Array | null,
   wave: Uint8Array | null,
 ): void {
-  const { opts, theme, timeline } = input;
+  let input = src;
+  const { opts, timeline } = input;
+  let theme = input.theme;
   const S = Math.min(W, H);
 
   // —— 0. 片头封面段：歌曲播放前的静态画面（含首尾轻微淡入淡出） ——
@@ -345,7 +410,16 @@ export function drawFrame(
   const inOutro = timeline.audio > 0 && tc >= outroStart;
 
   // —— 1. 背景层 ——
-  paintBackground(ctx, W, H, S, input, bands);
+  // 场景自带天空图且用户没有另选背景图时：天空图接管背景，跳过昂贵的封面毛玻璃
+  const sceneOn = isSceneVisualizer(opts.visualizer);
+  const skyTakenOver = sceneOn && !input.bgImage && !!input.scene?.background;
+  // 夜空图是深色画面：浅色主题的深色字压上去看不见，文字配色切到深色系（片头封面页仍用原主题）
+  if (skyTakenOver && theme.light) {
+    input = { ...input, theme: nightTextTheme(theme) };
+    theme = input.theme;
+  }
+  paintBackground(ctx, W, H, S, input, bands, skyTakenOver);
+  if (skyTakenOver) drawSceneSky(ctx, W, H, input.scene ?? null, tc);
 
   // —— 2. 内容层入场/退场变换 ——
   let alpha = 1;
@@ -403,12 +477,26 @@ export function drawFrame(
     ctx.restore();
   }
 
-  // —— 5. 专辑封面（黑胶圆盘）——
-  const layout = layoutOf(W, H, S);
-  drawCoverDisc(ctx, layout, input, tc, theme);
+  // —— 5. 专辑封面（黑胶圆盘；可在设置里隐藏，隐藏时歌词自动补位）——
+  const layout = layoutOf(W, H, S, opts.showDisc);
+  if (opts.showDisc) drawCoverDisc(ctx, layout, input, tc, theme);
 
   // —— 6. 音频可视化（t 传音频内时间：开场段音频未起时为 0，负值不影响确定性） ——
-  drawVisualizer(ctx, W, H, S, layout, input, bands, wave, Math.max(0, ta), timeline.audio);
+  if (sceneOn) {
+    meteorFrame.W = W;
+    meteorFrame.H = H;
+    meteorFrame.S = S;
+    meteorFrame.tc = tc;
+    // 音频起点（视频时间）：流星在主段才踩鼓点，前奏 / 尾奏走确定性的过场时间表
+    meteorFrame.audioStart = timeline.audio > 0 ? timeline.intro : Infinity;
+    meteorFrame.features = input.features ?? null;
+    meteorFrame.scene = opts.scene;
+    meteorFrame.images = input.scene ?? null;
+    meteorFrame.theme = theme;
+    drawMeteorScene(ctx, meteorFrame);
+  } else {
+    drawVisualizer(ctx, W, H, S, layout, input, bands, wave, Math.max(0, ta), timeline.audio);
+  }
 
   // —— 7. 歌词 ——
   drawLyrics(ctx, W, H, S, layout, input, ta, dt);
@@ -424,7 +512,10 @@ export function drawFrame(
   }
 }
 
-/** 背景层：主题渐变 + 背景图（随频段轻微脉动）或封面毛玻璃 + 压暗遮罩 */
+/**
+ * 背景层：主题渐变 + 背景图（随频段轻微脉动）或封面毛玻璃 + 压暗遮罩。
+ * skipCoverBlur：背景马上会被场景天空图整幅盖住时跳过毛玻璃（全屏模糊每帧开销大）。
+ */
 function paintBackground(
   ctx: CanvasRenderingContext2D,
   W: number,
@@ -432,6 +523,7 @@ function paintBackground(
   S: number,
   input: RenderInput,
   bands: Uint8Array | null,
+  skipCoverBlur = false,
 ): void {
   const { theme } = input;
   const bgGrad = ctx.createLinearGradient(0, 0, W * 0.35, H);
@@ -451,7 +543,7 @@ function paintBackground(
     ctx.restore();
     ctx.fillStyle = theme.light ? 'rgba(255,255,255,0.5)' : 'rgba(0,0,0,0.45)';
     ctx.fillRect(0, 0, W, H);
-  } else if (input.coverImage) {
+  } else if (input.coverImage && !skipCoverBlur) {
     // 无背景图时：用专辑封面做毛玻璃播放背景（放大裁剪 + 高斯模糊 + 压暗）
     ctx.save();
     // 四周外扩绘制：避免模糊边缘露出底色；ctx.filter 不支持时直接铺原图（遮罩兜底）
@@ -468,11 +560,27 @@ function paintBackground(
 function hexLuminance(hex: string): number {
   const m = /^#([0-9a-fA-F]{6})$/.exec(hex);
   if (!m) return 0.5;
-  const n = parseInt(m[1], 16);
+  const n = parseInt(m[1]!, 16);
   const r = (n >> 16) & 255;
   const g = (n >> 8) & 255;
   const b = n & 255;
   return (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255;
+}
+
+/**
+ * 夜空场景上的文字配色：场景天空图一律是深色画面，浅色主题的深色字压上去看不见，
+ * 所以天空图接管背景时文字切到「深空蓝」的浅色字；主色只在本身偏深（同样看不清）时才一并替换。
+ */
+function nightTextTheme(theme: Theme): Theme {
+  const night = THEMES[0]!;
+  return {
+    ...theme,
+    bg: night.bg,
+    fg: night.fg,
+    muted: night.muted,
+    accent: hexLuminance(theme.accent) < 0.45 ? night.accent : theme.accent,
+    light: false,
+  };
 }
 
 /**
@@ -984,6 +1092,7 @@ function drawVisualizer(
       dur,
       theme,
       layout,
+      fx: input.fx ?? NEUTRAL_FX,
     });
     if (drew) return;
   }
@@ -1132,8 +1241,11 @@ function drawLyrics(
     // 前一句 / 后一句（弱化小字，随当前句一起淡入淡出；跟随整体内容层 alpha）
     const layerAlpha = ctx.globalAlpha; // 内容层整体 alpha（开场/结尾动画）
     const contextAlpha = layerAlpha * a;
-    // 锚定唱片下缘 + 固定间距：横版约 0.655H，竖版自动跟随唱片（避免中带出现大空隙）
-    const contextY = layout.coverCy + layout.coverR + S * 0.125;
+    // 锚定唱片下缘 + 固定间距：横版约 0.655H，竖版自动跟随唱片（避免中带出现大空隙）；
+    // 唱片隐藏时歌词落在画面中下部（横版 0.6H / 竖版 0.52H），中部留给背景 / 流星
+    const contextY = layout.disc
+      ? layout.coverCy + layout.coverR + S * 0.125
+      : H * (H > S ? 0.52 : 0.6);
     if (opts.showPrevLyric && idx > 0) {
       const prev = lyrics[idx - 1];
       if (prev) {
@@ -1169,17 +1281,19 @@ function drawLyrics(
   // （list 模式频谱自动压扁，见 visMetrics）。行高按带高自适应压缩（下限），仍放不下
   // 时距当前行最远的行自动省略。当前行基准取「块在带内居中」，上下留白均衡。
   const isPortrait = H > S;
-  const isCircle = opts.visualizer === 'circle';
+  // 底部没有可视化元素的样式（环形频谱 / 流星雨）：可用带一直延伸到进度条之上
+  const openBottom = opts.visualizer === 'circle' || isSceneVisualizer(opts.visualizer);
   const coverBottom = layout.coverCy + layout.coverR;
   let boundBottom: number;
   let boundTop: number;
-  if (isCircle) {
+  if (openBottom) {
     const progressY = H - S * (isPortrait ? 0.065 : 0.052);
-    boundTop = coverBottom + S * 0.035; // 左右放射线最低端点（±50°）之下
+    // 唱片显示：避开左右放射线最低端点（±50°）之下；隐藏：从标题下方开始
+    boundTop = layout.disc ? coverBottom + S * 0.035 : S * 0.17;
     boundBottom = progressY - H * 0.02; // 胶囊进度条之上
   } else {
     boundBottom = visMetrics(input, H, S).top - H * 0.012;
-    boundTop = coverBottom + S * 0.03;
+    boundTop = layout.disc ? coverBottom + S * 0.03 : S * 0.17;
   }
   // 角色进度条：载体 + 尾迹占用带状区域，歌词可用带需再上移避让
   const actorTop = actorBandTop(input, W, H, S);
@@ -1217,6 +1331,9 @@ function drawLyrics(
   ctx.clip();
   ctx.textAlign = 'center';
   ctx.textBaseline = 'middle';
+  // 流星雨场景的歌词压在明亮的地平线晚霞上：勾一圈暗色描边才读得清（浅色主题是深色字，不需要）。
+  // 用描边而不是 shadowBlur：模糊阴影的耗时随分辨率涨得很快，录制 1080p 时拖帧
+  const sceneLyrics = isSceneVisualizer(opts.visualizer) && !theme.light;
   const from = Math.max(0, Math.floor(listScroll) - opts.lyricAbove - 1);
   const to = Math.min(lyrics.length - 1, Math.ceil(listScroll) + opts.lyricBelow + 1);
   for (let i = from; i <= to; i++) {
@@ -1242,6 +1359,13 @@ function drawLyrics(
     ctx.globalAlpha = listBase * (active ? 1 : 0.55 * (1 - dist * 0.7)) * edgeFade * winFade;
     ctx.fillStyle = active ? theme.accent : theme.fg;
     ctx.font = fontOf(active ? '700' : '500', S * (active ? 0.038 : 0.03));
+    if (sceneLyrics) {
+      // 暗色描边垫在填充之下：背景再亮、主题色再浅都立得住
+      ctx.lineJoin = 'round';
+      ctx.strokeStyle = 'rgba(0,0,0,0.5)';
+      ctx.lineWidth = S * (active ? 0.0062 : 0.0052);
+      ctx.strokeText(line.text, W / 2, y, W * 0.86);
+    }
     ctx.fillText(line.text, W / 2, y, W * 0.86);
   }
   ctx.restore();

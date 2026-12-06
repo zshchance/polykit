@@ -1,11 +1,13 @@
 import { describe, expect, it } from 'vitest';
 
+import { createFeatureQuery } from './audio-features';
 import {
   buildVisualizerPrompt,
   compileVisualizerForPreview,
   parseVisualizerAIOutput,
   scanVisualizerCode,
   syntheticBands,
+  syntheticFeatures,
 } from './custom-visualizers';
 import type { CustomVisualizerFrame } from './renderer';
 
@@ -38,7 +40,8 @@ function frame(overrides: Partial<CustomVisualizerFrame> = {}): CustomVisualizer
       muted: 'rgba(241,245,249,0.55)',
       light: false,
     },
-    layout: { coverCx: 240, coverCy: 97, coverR: 46 },
+    layout: { coverCx: 240, coverCy: 97, coverR: 46, disc: true },
+    fx: createFeatureQuery(null),
     ...overrides,
   };
 }
@@ -142,11 +145,34 @@ describe('syntheticBands · 合成频谱', () => {
   });
 });
 
+describe('syntheticFeatures · 演播用合成特征', () => {
+  it('起音与节拍曲线确定性且自洽：起音处脉冲最大、能量在 0-1', () => {
+    const f = syntheticFeatures();
+    expect(syntheticFeatures()).toBe(f); // 全局共享一份
+    const fx = createFeatureQuery(f);
+    expect(fx.ready).toBe(true);
+    const list = fx.onsets(0, 5);
+    expect(list.length).toBeGreaterThanOrEqual(5);
+    for (const o of list) {
+      expect(fx.pulse(o.t)).toBeCloseTo(o.strength, 5);
+      expect(fx.energy(o.t + 0.05)).toBeGreaterThan(0.2);
+    }
+    expect(fx.integral(1, 3)).toBeGreaterThan(0.2);
+    expect(fx.band(0, 2.5)).toBeGreaterThanOrEqual(0);
+  });
+});
+
 describe('buildVisualizerPrompt · 提示词', () => {
   it('包含用户描述、调用约定与硬性禁令', () => {
     const p = buildVisualizerPrompt('随低频炸开的光环');
     expect(p).toContain('随低频炸开的光环');
-    expect(p).toContain("new Function('ctx','W','H','S','bands','wave','t','dur','theme','layout'");
+    expect(p).toContain(
+      "new Function('ctx','W','H','S','bands','wave','t','dur','theme','layout','fx'",
+    );
+    expect(p).toContain('fx.pulse(t)');
+    expect(p).toContain('fx.integral(birth, t)');
+    expect(p).toContain('fx.onsets(t - life, t)');
+    expect(p).toContain('disc 为 false'); // 唱片隐藏时的构图约定
     expect(p).toContain('Math.random');
     expect(p).toContain('globalAlpha');
     expect(p).toContain('// 名称：');

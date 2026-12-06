@@ -202,8 +202,11 @@ export function tintActorAnimation(
 // ─────────────────────────── IndexedDB 素材库 ───────────────────────────
 
 const DB_NAME = 'song-video-assets';
-const DB_VERSION = 1;
+/** v1：assets（角色进度条素材）；v2：新增 scenes（流星雨场景素材，见 scene-assets.ts） */
+const DB_VERSION = 2;
 const STORE = 'assets';
+/** 流星雨场景素材仓（schema 见 scene-assets.ts） */
+const SCENE_STORE = 'scenes';
 const ID_PATTERN = /^sva:[a-z0-9]{4,32}$/;
 
 export interface ProgressAssetRecord {
@@ -223,7 +226,11 @@ export interface ProgressAssetRecord {
 
 let dbPromise: Promise<IDBDatabase | null> | null = null;
 
-function openDb(): Promise<IDBDatabase | null> {
+/**
+ * 打开工具素材库（角色进度条与流星雨场景共用一个库、各用各的仓）。
+ * 版本升级集中在这里：新增仓只追加，不动旧数据。
+ */
+export function openAssetsDb(): Promise<IDBDatabase | null> {
   if (dbPromise) return dbPromise;
   dbPromise = new Promise((resolve) => {
     if (typeof indexedDB === 'undefined') {
@@ -235,15 +242,22 @@ function openDb(): Promise<IDBDatabase | null> {
       req.onupgradeneeded = () => {
         const db = req.result;
         if (!db.objectStoreNames.contains(STORE)) db.createObjectStore(STORE, { keyPath: 'id' });
+        if (!db.objectStoreNames.contains(SCENE_STORE)) {
+          db.createObjectStore(SCENE_STORE, { keyPath: 'id' });
+        }
       };
       req.onsuccess = () => resolve(req.result);
       req.onerror = () => resolve(null);
+      // 旧版本页面（另一标签页）还占着库时升级会被阻塞：按「不可用」处理而不是一直挂着
+      req.onblocked = () => resolve(null);
     } catch {
       resolve(null);
     }
   });
   return dbPromise;
 }
+
+const openDb = openAssetsDb;
 
 function validRecord(it: unknown): it is ProgressAssetRecord {
   if (!it || typeof it !== 'object') return false;

@@ -6,9 +6,12 @@
  * dryRun 像素校验（本项目首创：离屏画布填已知底色跑一帧，像素无变化即拒收）→
  * 保存到 localStorage，在「音频可视化」区以 ⭐ chips 形式选用/删除。
  *
- * 代码约定：new Function('ctx','W','H','S','bands','wave','t','dur','theme','layout', code)
+ * 代码约定：
+ *   new Function('ctx','W','H','S','bands','wave','t','dur','theme','layout','fx', code)
  * 每帧调用一次（预览 rAF / 录制 30fps 共用），因此必须确定性（禁 Math.random 等，
  * 否则预览与导出视频逐帧不一致）、globalAlpha 乘法叠加（不打穿开场/结尾淡入淡出）。
+ * fx 是整首歌的离线音频特征（audio-features.ts）：节拍、能量随音乐加减速的历史都能查，
+ * AI 代码因此能写出「踩鼓点诞生、随能量冲刺」这类依赖历史的粒子 / 流星效果。
  *
  * 存储形态（JSON）：{ "version": 1, "items": CustomVisualizer[] }
  */
@@ -16,6 +19,7 @@
 import { readJSON, writeJSON } from '@/core/utils/storage';
 import { findDangerousPattern, dangerousCodeReason } from '@/core/utils/ai-code-guard';
 
+import { createFeatureQuery, type AudioFeatureQuery, type AudioFeatures } from './audio-features';
 import { THEMES, type Theme } from './options';
 import type { CustomVisualizerDraw, CustomVisualizerFrame } from './renderer';
 
@@ -150,6 +154,7 @@ type RawVizFn = (
   dur: number,
   theme: Theme,
   layout: CustomVisualizerFrame['layout'],
+  fx: AudioFeatureQuery,
 ) => void;
 
 /** 编译函数体（只做语法编译，不扫描不试跑；语法错原样抛出） */
@@ -166,9 +171,13 @@ function compileRaw(code: string): RawVizFn {
     'dur',
     'theme',
     'layout',
+    'fx',
     code,
   ) as RawVizFn;
 }
+
+/** dryRun 用的待机特征查询（无音频；纯函数，可共享） */
+const NEUTRAL_FX = createFeatureQuery(null);
 
 /** 单帧耗时超过该值视为超帧（录制为 30fps 实时编码，单帧预算约 33ms，留编码余量） */
 const FRAME_BUDGET_MS = 8;
@@ -201,6 +210,7 @@ function guardRaw(raw: RawVizFn): CustomVisualizerDraw {
         frame.dur,
         frame.theme,
         frame.layout,
+        frame.fx,
       );
     } catch {
       dead = true;
@@ -251,6 +261,66 @@ export function getCustomVisualizerDraw(id: string): CustomVisualizerDraw | null
   }
   drawCache.set(id, draw);
   return draw;
+}
+
+/** 合成离线特征的循环长度（秒）：演播画布按它取模，长时间预览不越界 */
+export const DEMO_LOOP_SEC = 60;
+
+let demoFeaturesCache: AudioFeatures | null = null;
+
+/**
+ * 演播 / 单测用的合成离线特征：与 syntheticBands 同一个节拍（约 1.1Hz），
+ * 让依赖 fx 的 AI 代码在演播画布里就能看到「踩鼓点」的效果。纯数据，可全局共享。
+ */
+export function syntheticFeatures(): AudioFeatures {
+  if (demoFeaturesCache) return demoFeaturesCache;
+  const hop = 512 / 44100;
+  const B = 24;
+  const frames = Math.ceil(DEMO_LOOP_SEC / hop);
+  const energy = new Uint8Array(frames);
+  const level = new Uint8Array(frames);
+  const low = new Uint8Array(frames);
+  const mid = new Uint8Array(frames);
+  const high = new Uint8Array(frames);
+  const bands = new Uint8Array(frames * B);
+  const energyCum = new Float64Array(frames + 1);
+  for (let n = 0; n < frames; n++) {
+    const t = n * hop;
+    const beat = 0.6 + 0.4 * Math.sin(t * Math.PI * 2 * 1.1); // 与 syntheticBands 同一条节拍曲线
+    energy[n] = Math.round(255 * Math.min(1, 0.28 + beat * 0.62));
+    level[n] = Math.round(255 * 0.55);
+    low[n] = Math.round(255 * Math.min(1, 0.2 + beat * 0.75));
+    mid[n] = Math.round(255 * (0.45 + 0.15 * Math.sin(t * Math.PI * 2 * 0.3)));
+    high[n] = Math.round(255 * (0.3 + 0.25 * (0.5 + 0.5 * Math.sin(t * Math.PI * 2 * 2.2))));
+    for (let b = 0; b < B; b++) {
+      const tilt = 1 - (b / B) * 0.55;
+      const wob = 0.75 + 0.25 * Math.sin(b * 0.7 + t * 3.1);
+      bands[n * B + b] = Math.round(255 * Math.min(1, Math.max(0, beat * tilt * wob * 0.85)));
+    }
+    energyCum[n + 1] = energyCum[n]! + energy[n]!;
+  }
+  const onsetTimes: number[] = [];
+  const onsetStrength: number[] = [];
+  for (let k = 0; k / 1.1 < DEMO_LOOP_SEC; k++) {
+    onsetTimes.push(k / 1.1);
+    onsetStrength.push(k % 4 === 0 ? 1 : k % 2 === 0 ? 0.8 : 0.55);
+  }
+  demoFeaturesCache = {
+    hop,
+    frames,
+    duration: DEMO_LOOP_SEC,
+    bandCount: B,
+    bands,
+    energy,
+    level,
+    low,
+    mid,
+    high,
+    energyCum,
+    onsetTimes: Float32Array.from(onsetTimes),
+    onsetStrength: Float32Array.from(onsetStrength),
+  };
+  return demoFeaturesCache;
 }
 
 // ─────────────────────────── dryRun 像素校验 ───────────────────────────
@@ -321,11 +391,24 @@ export function dryRunVisualizer(code: string): { ok: boolean; reason?: string }
   const S = Math.min(DRY_W, DRY_H);
   try {
     ctx.save();
-    raw(ctx, DRY_W, DRY_H, S, bands, wave, 12.5, 180, THEMES[0]!, {
-      coverCx: DRY_W / 2,
-      coverCy: DRY_H * 0.36,
-      coverR: S * 0.17,
-    });
+    raw(
+      ctx,
+      DRY_W,
+      DRY_H,
+      S,
+      bands,
+      wave,
+      12.5,
+      180,
+      THEMES[0]!,
+      {
+        coverCx: DRY_W / 2,
+        coverCy: DRY_H * 0.36,
+        coverR: S * 0.17,
+        disc: true,
+      },
+      NEUTRAL_FX,
+    );
   } catch (e) {
     return { ok: false, reason: '运行时报错：' + (e instanceof Error ? e.message : String(e)) };
   } finally {
@@ -384,7 +467,9 @@ export function parseVisualizerAIOutput(
 
 /**
  * 组装「用 AI 生成自定义频谱样式」的提示词。
- * 约定与禁令必须写全：确定性（预览/导出/拖动一致）、globalAlpha 乘法、禁全屏填充。
+ * 约定与禁令必须写全：确定性（预览/导出/拖动一致）、globalAlpha 乘法、禁全屏填充；
+ * 并给出「随音乐运动」的三种写法（瞬时律动 / 加减速位移 / 节拍生成），让 AI 能写出
+ * 踩鼓点、有加减速的粒子 / 流星类效果。
  */
 export function buildVisualizerPrompt(description: string): string {
   const desc = description.trim() || '有创意、随音乐跳动的频谱';
@@ -395,7 +480,7 @@ ${desc}
 
 【代码约定（必须严格遵守）】
 你的代码是一个「函数体」，工具会这样调用它（每帧一次）：
-new Function('ctx','W','H','S','bands','wave','t','dur','theme','layout', <你的代码>)(...)
+new Function('ctx','W','H','S','bands','wave','t','dur','theme','layout','fx', <你的代码>)(...)
 参数说明：
 - ctx: CanvasRenderingContext2D 画布上下文，只管往上面画
 - W, H: 画布宽高（px）；S = min(W, H)——所有尺寸一律用 S 的比例表达（如 S*0.05），适配 16:9 / 9:16 / 1:1
@@ -403,11 +488,30 @@ new Function('ctx','W','H','S','bands','wave','t','dur','theme','layout', <你�
 - wave: Uint8Array(2048)，时域波形 0-255（128 = 中线）
 - t: 当前音频时间（秒，从歌曲起点计）；dur: 音频总时长（秒）
 - theme: { bg:[起,止], fg, accent, muted, light } —— 颜色只能取自这里，以 theme.accent 为主
-- layout: { coverCx, coverCy, coverR } —— 画面中专辑封面黑胶盘的圆心与半径（构图参考，即使无封面也存在）
+- layout: { coverCx, coverCy, coverR, disc } —— 画面中专辑封面黑胶盘的圆心与半径（构图参考，即使无封面也存在）；disc 为 false 表示唱片已被隐藏、画面中部是空的
+- fx: 整首歌离线分析得到的「确定性音频特征」。任何时刻 t 都能查询，预览 / 导出 / 拖动进度条结果完全一致：
+    fx.ready            歌曲分析完成后才为 true；false 时以下接口返回确定性的待机律动（照常调用即可）
+    fx.energy(t)        瞬时能量 0-1（跟随鼓点）
+    fx.level(t)         乐段能量 0-1（约 1 秒平均，可区分主歌 / 副歌）
+    fx.low(t) / fx.mid(t) / fx.high(t)   低 / 中 / 高频包络 0-1
+    fx.band(i, t)       第 i 个频段（共 24 个，低频在前）0-1
+    fx.pulse(t)         节拍脉冲：每次鼓点处为该拍强度，约 0.35 秒内衰减到 0
+    fx.integral(t0, t1) [t0, t1] 内的平均能量 0-1
+    fx.onsets(t0, t1)   区间内的起音列表 [{ t, strength }]（时间升序，强度 0-1）
+
+【随音乐运动的三种写法（按需选用）】
+1. 瞬时律动（跟着鼓点跳）：  const r = S * 0.02 * (1 + fx.pulse(t) * 0.5);
+2. 加减速位移（副歌冲得快、主歌放缓）：
+   const travel = speed * (0.6 + 0.9 * fx.integral(birth, t)) * (t - birth);   // birth = 粒子诞生时刻
+   pos = start + dir * travel
+3. 节拍生成（踩着鼓点出现）：
+   const list = fx.onsets(t - life, t);
+   for (let k = 0; k < list.length; k++) { const age = t - list[k].t; /* 用 age 驱动淡入淡出与位移 */ }
+确定性伪随机（禁止 Math.random）：
+   const hash = (i) => { const x = Math.sin(i * 127.1 + 311.7) * 43758.5453; return x - Math.floor(x); };
 
 【⚠ 硬性禁令（违反任何一条都会被工具拒收）】
-1. 禁止使用 Math.random() / Date.now() / new Date() / performance.now() —— 预览是实时播放、导出是逐帧录制、进度条可来回拖动，非确定性 API 会导致画面不一致。需要随机感请用确定性伪随机：
-   const hash = (i, t) => { const x = Math.sin(i * 127.1 + Math.floor(t * 30) * 311.7) * 43758.5453; return x - Math.floor(x); };
+1. 禁止使用 Math.random() / Date.now() / new Date() / performance.now() —— 预览是实时播放、导出是逐帧录制、进度条可来回拖动，非确定性 API 会导致画面不一致。需要随机感请用上面的 hash(i)。
 2. 禁止触碰 document / window / location / fetch / localStorage 等任何全局对象（工具会静态扫描，命中即拒收）——只使用上面传入的参数。
 3. 禁止 setTimeout / setInterval / requestAnimationFrame——你的代码每帧被同步调用一次。
 4. 禁止对整个画布做不透明全屏填充（如 fillRect(0,0,W,H) 用不透明色）——你画在背景与歌词之上，全屏填充会盖住它们。
@@ -416,8 +520,8 @@ new Function('ctx','W','H','S','bands','wave','t','dur','theme','layout', <你�
 
 【构图要求】
 - 画面中部偏下是歌词区（单行大字或滚动列表），layout 处是封面圆盘——频谱沿画面底部、环绕封面或画面边缘布置，避免大面积遮挡歌词。
-- 静音帧（bands 全 0）也要有稳定的「待机」画面，不能完全消失。
-- 性能：每帧绘制调用 ≤ 2000 次（录制是 30fps 实时编码，过重会掉帧）；避免大面积 shadowBlur。
+- 必须有稳定的「待机」画面：静音帧、fx.ready 为 false、fx.onsets 返回空数组时也要画出可见内容（不能完全消失）。
+- 发光用 lighter 叠加 + 多层描边实现；性能：每帧绘制调用 ≤ 2000 次（录制是 30fps 实时编码，过重会掉帧）；避免大面积 shadowBlur。
 
 【输出格式】
 只输出一个 \`\`\`js 围栏代码块，第一行必须是注释声明名称：
@@ -444,6 +548,30 @@ for (let i = 0; i < n; i++) {
   ctx.moveTo(layout.coverCx + cos * r1, layout.coverCy + sin * r1);
   ctx.lineTo(layout.coverCx + cos * (r1 + len), layout.coverCy + sin * (r1 + len));
   ctx.stroke();
+}
+ctx.globalAlpha = base;
+\`\`\`
+
+【节拍粒子示例（fx 的用法：踩鼓点诞生 + 随能量加减速，同样不要照抄）】
+\`\`\`js
+// 名称：节拍星火
+const base = ctx.globalAlpha;
+const life = 1.2;
+const hash = (i) => { const x = Math.sin(i * 127.1 + 311.7) * 43758.5453; return x - Math.floor(x); };
+const list = fx.onsets(t - life, t);
+for (let k = 0; k < list.length; k++) {
+  const o = list[k];
+  const age = t - o.t;
+  const i = Math.round(o.t * 100) + k;
+  const ang = hash(i) * Math.PI * 2;
+  const travel = S * 0.45 * o.strength * fx.integral(o.t, t) * age + S * 0.02 * age;
+  const x = layout.coverCx + Math.cos(ang) * (layout.coverR + travel);
+  const y = layout.coverCy + Math.sin(ang) * (layout.coverR + travel);
+  ctx.globalAlpha = base * (1 - age / life) * o.strength;
+  ctx.fillStyle = theme.accent;
+  ctx.beginPath();
+  ctx.arc(x, y, S * 0.006 * (1 + fx.pulse(t)), 0, Math.PI * 2);
+  ctx.fill();
 }
 ctx.globalAlpha = base;
 \`\`\``;

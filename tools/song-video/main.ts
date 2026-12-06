@@ -7,11 +7,39 @@ import { sanitizeFilePart } from '@/core/utils/download';
 import { readJSON, writeJSON } from '@/core/utils/storage';
 
 import {
+  analyzeAudioFeatures,
+  createFeatureQuery,
+  type AudioFeatureQuery,
+  type AudioFeatures,
+} from './audio-features';
+import {
   getSharedAudioContext,
   loadAudioFile,
   resumeAudioContext,
   type LoadedAudio,
 } from './audio';
+import {
+  BUILTIN_SCENE_ASSETS,
+  MAX_SCENE_ELEMENTS,
+  builtinSceneAsset,
+  deleteSceneAsset,
+  invalidateSceneImageCache,
+  listSceneAssets,
+  loadSceneImage,
+  prepareSceneBackground,
+  prepareSceneElement,
+  saveSceneAsset,
+  type SceneAssetRecord,
+  type SceneAssetRole,
+} from './scene-assets';
+import {
+  addSceneStyle,
+  cloneScene,
+  loadSceneStyles,
+  pruneSceneAssets,
+  removeSceneStyle,
+  type SceneStyle,
+} from './scene-styles';
 import {
   addCustomTheme,
   loadCustomThemes,
@@ -38,6 +66,7 @@ import {
   PROGRESS_PRESETS,
   PROGRESS_TRAILS,
   RESOLUTIONS,
+  SCENE_ANCHORS,
   THEMES,
   VISUALIZERS,
   computeTimeline,
@@ -45,6 +74,7 @@ import {
   getResolution,
   getTheme,
   isCustomVisualizerId,
+  isSceneVisualizer,
   type AspectId,
   type CoverStyleId,
   type EndRollModeId,
@@ -54,6 +84,9 @@ import {
   type ProgressMotionId,
   type ProgressTrailId,
   type ResolutionId,
+  type SceneAnchorId,
+  type SceneImageRef,
+  type SceneOptions,
   type Theme,
   type Timeline,
   type VisualizerSelection,
@@ -106,6 +139,7 @@ import {
   type ActorAnimation,
   type ImageAsset,
   type RenderInput,
+  type SceneImages,
 } from './renderer';
 import { startRecording, isWakeLockSupported, type RecordHandle } from './recorder';
 import { loadOptions, saveOptions } from './settings';
@@ -337,6 +371,16 @@ function render(): void {
   let actorAssetToken = 0;
   /** 用户是否手动编辑过标题（未编辑时选新歌自动跟随文件名） */
   let titleEdited = false;
+  /** 流星雨场景已解析的素材（每帧读取，异步解析后写入） */
+  let sceneImages: SceneImages | null = null;
+  /** 防止快速切换素材时旧图片后到覆盖新素材 */
+  let sceneAssetToken = 0;
+  /** 本机场景素材列表缓存；null = 尚未读取 */
+  let sceneAssetList: SceneAssetRecord[] | null = null;
+  /** 整首歌的离线节奏特征：选歌后异步分析，完成前为 null（流星 / AI 频谱按待机律动绘制） */
+  let features: AudioFeatures | null = null;
+  let featuresQuery: AudioFeatureQuery | null = null;
+  let featuresPending: Promise<unknown> | null = null;
 
   // —— 派生数据缓存（预览每帧调用 buildRenderInput，歌词解析/时间轴不能每帧重算） ——
   let lyricsCache: LyricLine[] | null | undefined; // undefined = 需要重算
@@ -400,7 +444,61 @@ function render(): void {
         typeof opts.visualizer === 'string' && isCustomVisualizerId(opts.visualizer)
           ? getCustomVisualizerDraw(opts.visualizer)
           : null,
+      scene: sceneImages,
+      features,
+      fx: featuresQuery,
     };
+  }
+
+  /** 选歌后启动离线节奏分析（分片让出主线程，不卡界面）；完成即重画静态帧 */
+  function startFeatureAnalysis(buffer: AudioBuffer): void {
+    features = null;
+    featuresQuery = null;
+    featuresPending = analyzeAudioFeatures(buffer)
+      .then((f) => {
+        features = f;
+        featuresQuery = createFeatureQuery(f);
+        drawStaticFrame();
+      })
+      .catch(() => {
+        /* 分析失败：流星雨退化为待机律动，其余功能不受影响 */
+      });
+  }
+
+  /**
+   * 按 opts.scene 解析场景素材（内置素材随工具打包；上传素材从 IndexedDB 读）。
+   * 顶部「背景图」选了文件时优先用它，场景背景让位；载入失败的元素自动跳过。
+   */
+  async function refreshSceneImages(): Promise<void> {
+    const token = ++sceneAssetToken;
+    if (!isSceneVisualizer(opts.visualizer)) {
+      sceneImages = null;
+      drawStaticFrame();
+      return;
+    }
+    const a = getAspect(opts.aspect);
+    const portrait = a.h > a.w;
+    const sc = opts.scene;
+    const [bg, ...loaded] = await Promise.all([
+      sc.background && !bgAsset ? loadSceneImage(sc.background, portrait) : Promise.resolve(null),
+      ...sc.elements.map((el) => loadSceneImage(el, portrait)),
+    ]);
+    if (token !== sceneAssetToken) return; // 已有更新的解析请求，丢弃本次结果
+    const elements: SceneImages['elements'] = [];
+    sc.elements.forEach((el, i) => {
+      const item = loaded[i];
+      if (item) {
+        elements.push({
+          img: item.img,
+          w: item.w,
+          h: item.h,
+          blend: item.blend,
+          anchor: el.anchor,
+        });
+      }
+    });
+    sceneImages = { background: bg, elements };
+    drawStaticFrame();
   }
 
   // ──────────────── 预览画布与播放器 ────────────────
@@ -732,6 +830,7 @@ function render(): void {
     onFile: async (f) => {
       const loaded = await loadAudioFile(f);
       audio = loaded;
+      startFeatureAnalysis(loaded.buffer);
       invalidateDerived();
       if (!titleEdited) {
         // 标题默认跟随歌曲文件名（用户改过则尊重用户输入）
@@ -748,6 +847,9 @@ function render(): void {
     },
     onClear: () => {
       audio = null;
+      features = null;
+      featuresQuery = null;
+      featuresPending = null;
       invalidateDerived();
       stopPreview(true);
       updateGenerateState();
@@ -792,12 +894,14 @@ function render(): void {
       bgAsset = asset;
       bgUrl = url;
       drawStaticFrame();
+      void refreshSceneImages(); // 顶部背景图优先于场景背景
     },
     onClear: () => {
       if (bgUrl) URL.revokeObjectURL(bgUrl);
       bgUrl = null;
       bgAsset = null;
       drawStaticFrame();
+      void refreshSceneImages();
     },
   });
 
@@ -820,13 +924,37 @@ function render(): void {
     },
   });
 
+  /** 居中唱片圆盘显隐：隐藏时歌词自动补位（片头封面页 / 背景毛玻璃不受影响） */
+  const discInput = h('input', {
+    type: 'checkbox',
+    class: 'h-4 w-4 accent-[var(--accent)]',
+    checked: opts.showDisc,
+    onchange: (e) => setDiscVisible((e.target as HTMLInputElement).checked),
+  }) as HTMLInputElement;
+  const discRow = h(
+    'label',
+    {
+      class: 'flex cursor-pointer items-center gap-2 text-sm text-[var(--fg-muted)]',
+      title: '关闭后画面中央不再显示专辑封面黑胶盘，歌词自动上移补位',
+    },
+    [discInput, '在画面中央显示唱片圆盘'],
+  );
+
   // ──────────────── 设置面板 ────────────────
   /** 统一入口：任何选项变化 → 落库 + 失效缓存 + 刷新画布 */
   function updateOptions(mutate: () => void): void {
+    const prevViz = opts.visualizer;
+    const prevAspect = opts.aspect;
     mutate();
     saveOptions(opts);
     invalidateDerived();
     applyAspectToCanvas();
+    // 可视化样式 / 画幅变化会改变场景素材的取舍（横竖版天空图）：同步面板并重新解析
+    if (prevViz !== opts.visualizer || prevAspect !== opts.aspect) {
+      syncSceneUI();
+      void refreshSceneImages();
+    }
+    syncSceneHints();
     drawStaticFrame();
   }
 
@@ -862,6 +990,680 @@ function render(): void {
       paintVizChips();
     },
   );
+
+  // ──────────────── 流星雨场景：素材 / 参数 / 样式资产 ────────────────
+  // 「流星雨」是场景型频谱：背景天空 + 元素贴图 + 程序流星。素材分内置（随工具打包）
+  // 与「我的素材」（IndexedDB，只存本机）；整套选择可存成「频谱样式资产」一键套用。
+
+  const sceneStatus = h('p', { class: 'hidden text-xs leading-relaxed' });
+  /** 场景区状态行（配色约定同角色进度区） */
+  function setSceneStatus(msg: string, tone: 'ok' | 'warn' | 'err' = 'err'): void {
+    sceneStatus.classList.toggle('hidden', !msg);
+    sceneStatus.textContent = msg;
+    sceneStatus.style.color =
+      tone === 'ok' ? '#22c55e' : tone === 'warn' ? '#d97706' : 'var(--holiday-legal)';
+  }
+
+  /** 浅色主题提示：夜空背景是深色画面，浅色主题下标题 / 歌词会自动改用浅色字——提示一句免得以为主题没生效 */
+  const lightThemeHint = h('p', {
+    class: 'hidden text-[10px] leading-relaxed text-[var(--fg-muted)]',
+    textContent: '当前是浅色主题：夜空背景是深色画面，标题与歌词会自动改用浅色字。',
+  });
+  function syncSceneHints(): void {
+    const show =
+      isSceneVisualizer(opts.visualizer) &&
+      !!opts.scene.background &&
+      resolveTheme(opts.theme).light;
+    lightThemeHint.classList.toggle('hidden', !show);
+  }
+
+  const sceneMiniBtnCls =
+    'rounded-md border border-[var(--border)] bg-[var(--bg)] px-2 py-1 text-[11px] text-[var(--fg-muted)] transition-colors hover:border-[var(--accent)] hover:text-[var(--accent)]';
+  const sceneChipCls =
+    'flex items-center gap-1 rounded-md border border-[var(--border)] bg-[var(--bg)] px-1.5 py-1 text-[11px] text-[var(--fg-muted)] transition-colors hover:border-[var(--accent)] hover:text-[var(--accent)]';
+
+  /** 选中态高亮（轮廓 + 主色描边，与主题 / 载体按钮一致） */
+  function paintChip(btn: HTMLButtonElement, active: boolean): void {
+    btn.style.outline = active ? '2px solid var(--accent)' : 'none';
+    btn.style.outlineOffset = '2px';
+  }
+
+  function sameRef(a: SceneImageRef | null | undefined, b: SceneImageRef): boolean {
+    return !!a && a.kind === b.kind && a.id === b.id;
+  }
+
+  /** 悬停显示删除角标的外壳（与主题 / 素材 chips 同款交互） */
+  function withDeleteBadge(
+    inner: HTMLElement,
+    label: string,
+    title: string,
+    ondelete: () => void,
+  ): HTMLElement {
+    const del = h(
+      'button',
+      {
+        type: 'button',
+        'aria-label': label,
+        title,
+        class:
+          'absolute -right-1.5 -top-1.5 hidden h-4.5 w-4.5 items-center justify-center rounded-full bg-red-500 text-[9px] leading-none text-white shadow group-hover:flex',
+        textContent: '✕',
+        onclick: (e) => {
+          e.stopPropagation();
+          ondelete();
+        },
+      },
+      [],
+    );
+    return h('div', { class: 'group relative' }, [inner, del]);
+  }
+
+  const ANCHOR_ORDER: SceneAnchorId[] = SCENE_ANCHORS.map((a) => a.id);
+  /** 上传元素按加入顺序轮换的默认摆放位置 */
+  const UPLOAD_ANCHORS: SceneAnchorId[] = ['tr', 'tl', 'br', 'bl', 'r', 'l'];
+  const anchorLabel = (id: SceneAnchorId): string =>
+    SCENE_ANCHORS.find((a) => a.id === id)?.label ?? id;
+
+  // —— 素材 chips ——
+  const sceneBgWrap = h('div', { class: 'flex flex-wrap gap-1.5' }, []);
+  const sceneElWrap = h('div', { class: 'flex flex-wrap gap-1.5' }, []);
+  const sceneSelectedWrap = h('div', { class: 'hidden flex flex-wrap items-center gap-1.5' }, []);
+  /** 我的素材缩略图 objectURL（重建时统一回收） */
+  let sceneThumbUrls: string[] = [];
+
+  const sceneBgInput = h('input', {
+    type: 'file',
+    accept: 'image/*',
+    class: 'hidden',
+  }) as HTMLInputElement;
+  sceneBgInput.addEventListener('change', () => {
+    const file = sceneBgInput.files?.[0];
+    sceneBgInput.value = '';
+    if (file) void importSceneFile(file, 'background');
+  });
+  const sceneElInput = h('input', {
+    type: 'file',
+    accept: 'image/*',
+    class: 'hidden',
+  }) as HTMLInputElement;
+  sceneElInput.addEventListener('change', () => {
+    const file = sceneElInput.files?.[0];
+    sceneElInput.value = '';
+    if (file) void importSceneFile(file, 'element');
+  });
+
+  /**
+   * 场景「结构」变化（换背景 / 增减元素 / 改摆放）的统一入口：
+   * 落库 + 重画 + 重建 chips + 重新解析素材 + 刷新样式资产高亮。
+   */
+  function mutateScene(mutate: () => void): void {
+    updateOptions(mutate);
+    rebuildSceneChips();
+    void refreshSceneImages();
+    paintSceneStyleChips();
+  }
+
+  function selectSceneBackground(ref: SceneImageRef | null): void {
+    mutateScene(() => {
+      opts.scene.background = ref;
+    });
+    setSceneStatus(ref ? '' : '已改用默认背景（主题渐变 / 封面毛玻璃 / 顶部背景图）。', 'ok');
+  }
+
+  function toggleSceneElement(ref: SceneImageRef, anchor?: SceneAnchorId): void {
+    const exists = opts.scene.elements.some((e) => sameRef(e, ref));
+    if (!exists && opts.scene.elements.length >= MAX_SCENE_ELEMENTS) {
+      setSceneStatus(`最多同时叠加 ${MAX_SCENE_ELEMENTS} 个元素，请先移除一个。`, 'warn');
+      return;
+    }
+    mutateScene(() => {
+      const list = opts.scene.elements;
+      const idx = list.findIndex((e) => sameRef(e, ref));
+      if (idx >= 0) list.splice(idx, 1);
+      else {
+        list.push({
+          ...ref,
+          anchor: anchor ?? UPLOAD_ANCHORS[list.length % UPLOAD_ANCHORS.length]!,
+        });
+      }
+    });
+    setSceneStatus('');
+  }
+
+  /** 已选元素行：显示摆放位置，点击轮换 */
+  function rebuildSceneSelected(): void {
+    sceneSelectedWrap.replaceChildren();
+    const list = opts.scene.elements;
+    sceneSelectedWrap.classList.toggle('hidden', list.length === 0);
+    sceneSelectedWrap.append(
+      h('span', {
+        class: 'text-[11px] text-[var(--fg-muted)]',
+        textContent: '已选元素 · 点击位置可切换：',
+      }),
+    );
+    list.forEach((el, i) => {
+      const name =
+        el.kind === 'builtin'
+          ? (builtinSceneAsset(el.id)?.label ?? el.id)
+          : (sceneAssetList?.find((r) => r.id === el.id)?.name ?? '我的素材');
+      sceneSelectedWrap.append(
+        h(
+          'button',
+          {
+            type: 'button',
+            class: sceneMiniBtnCls,
+            title: `切换「${name}」的摆放位置`,
+            onclick: () =>
+              mutateScene(() => {
+                const cur = opts.scene.elements[i];
+                if (cur) {
+                  cur.anchor =
+                    ANCHOR_ORDER[(ANCHOR_ORDER.indexOf(cur.anchor) + 1) % ANCHOR_ORDER.length] ??
+                    'tl';
+                }
+              }),
+          },
+          [`${name} · ${anchorLabel(el.anchor)}`],
+        ),
+      );
+    });
+  }
+
+  /** 重建背景 / 元素 chips（内置 + 我的素材）与已选元素行 */
+  function rebuildSceneChips(): void {
+    for (const url of sceneThumbUrls) URL.revokeObjectURL(url);
+    sceneThumbUrls = [];
+    sceneBgWrap.replaceChildren();
+    sceneElWrap.replaceChildren();
+    const sc = opts.scene;
+
+    const defaultBg = h(
+      'button',
+      {
+        type: 'button',
+        class: sceneChipCls,
+        title: '不使用场景背景：沿用主题渐变 / 封面毛玻璃 / 顶部背景图',
+        onclick: () => selectSceneBackground(null),
+      },
+      ['默认背景'],
+    ) as HTMLButtonElement;
+    paintChip(defaultBg, sc.background === null);
+    sceneBgWrap.append(defaultBg);
+
+    for (const b of BUILTIN_SCENE_ASSETS) {
+      const ref: SceneImageRef = { kind: 'builtin', id: b.id };
+      const thumb = h('img', {
+        src: b.thumb,
+        alt: '',
+        class:
+          b.role === 'background'
+            ? 'h-6 w-9 rounded object-cover'
+            : 'h-6 w-6 rounded bg-[#1b2440] object-contain',
+      });
+      const btn = h(
+        'button',
+        {
+          type: 'button',
+          class: sceneChipCls,
+          title:
+            b.role === 'background'
+              ? `使用内置背景「${b.label}」`
+              : `${sc.elements.some((e) => sameRef(e, ref)) ? '移除' : '添加'}元素「${b.label}」`,
+          onclick: () =>
+            b.role === 'background'
+              ? selectSceneBackground(sameRef(sc.background, ref) ? null : ref)
+              : toggleSceneElement(ref, b.anchor),
+        },
+        [thumb, h('span', { textContent: b.label })],
+      ) as HTMLButtonElement;
+      paintChip(
+        btn,
+        b.role === 'background'
+          ? sameRef(sc.background, ref)
+          : sc.elements.some((e) => sameRef(e, ref)),
+      );
+      (b.role === 'background' ? sceneBgWrap : sceneElWrap).append(btn);
+    }
+
+    for (const rec of sceneAssetList ?? []) {
+      const url = URL.createObjectURL(rec.blob);
+      sceneThumbUrls.push(url);
+      const ref: SceneImageRef = { kind: 'asset', id: rec.id };
+      const thumb = h('img', {
+        src: url,
+        alt: '',
+        class:
+          rec.role === 'background'
+            ? 'h-6 w-9 rounded object-cover'
+            : 'h-6 w-6 rounded bg-[#1b2440] object-contain',
+      });
+      const nameEl = h('span', { class: 'max-w-[4.5rem] truncate', textContent: rec.name });
+      if (rec.role === 'background') {
+        const btn = h(
+          'button',
+          {
+            type: 'button',
+            class: sceneChipCls,
+            title: `使用我的背景「${rec.name}」（只保存在本机）`,
+            onclick: () => selectSceneBackground(sameRef(sc.background, ref) ? null : ref),
+          },
+          [thumb, nameEl],
+        ) as HTMLButtonElement;
+        paintChip(btn, sameRef(sc.background, ref));
+        sceneBgWrap.append(
+          withDeleteBadge(
+            btn,
+            `删除背景 ${rec.name}`,
+            '删除此背景素材（仅本机）',
+            () => void deleteSceneAssetAndClean(rec),
+          ),
+        );
+      } else {
+        const btn = h(
+          'button',
+          {
+            type: 'button',
+            class: sceneChipCls,
+            title: `${sc.elements.some((e) => sameRef(e, ref)) ? '移除' : '添加'}我的元素「${rec.name}」（只保存在本机）`,
+            onclick: () => toggleSceneElement(ref),
+          },
+          [thumb, nameEl],
+        ) as HTMLButtonElement;
+        paintChip(
+          btn,
+          sc.elements.some((e) => sameRef(e, ref)),
+        );
+        sceneElWrap.append(
+          withDeleteBadge(
+            btn,
+            `删除元素 ${rec.name}`,
+            '删除此元素素材（仅本机）',
+            () => void deleteSceneAssetAndClean(rec),
+          ),
+        );
+      }
+    }
+    rebuildSceneSelected();
+  }
+
+  /** 读取本机素材列表后重建 chips */
+  async function reloadSceneAssets(): Promise<void> {
+    sceneAssetList = await listSceneAssets();
+    rebuildSceneChips();
+  }
+
+  /** 删除素材：清掉当前设置里的引用（已存样式在套用时再清理） */
+  async function deleteSceneAssetAndClean(rec: SceneAssetRecord): Promise<void> {
+    const ok = await confirmDialog(
+      `确定删除素材「${rec.name}」吗？正在使用它的场景会移除该素材，已存的样式资产套用时也会自动跳过它。`,
+      { title: '删除场景素材', danger: true, confirmText: '删除' },
+    );
+    if (!ok) return;
+    const deleted = await deleteSceneAsset(rec.id);
+    if (!deleted) {
+      setSceneStatus('删除失败，请重试。', 'err');
+      return;
+    }
+    invalidateSceneImageCache(rec.id);
+    sceneAssetList = (sceneAssetList ?? []).filter((r) => r.id !== rec.id);
+    mutateScene(() => {
+      opts.scene = pruneSceneAssets(opts.scene, new Set((sceneAssetList ?? []).map((r) => r.id)));
+    });
+    setSceneStatus(`已删除素材「${rec.name}」。`, 'ok');
+  }
+
+  /** 导入背景 / 元素：处理（缩放 / 自动抠像）→ 存入本机素材库 → 立即选用 */
+  async function importSceneFile(file: File, role: SceneAssetRole): Promise<void> {
+    try {
+      setSceneStatus('正在处理图片…', 'warn');
+      const processed =
+        role === 'background'
+          ? await prepareSceneBackground(file)
+          : await prepareSceneElement(file);
+      const record = await saveSceneAsset({
+        name: cleanAssetName(file.name),
+        role,
+        blob: processed.blob,
+        width: processed.width,
+        height: processed.height,
+        blend: processed.blend,
+      });
+      if (!record) {
+        throw new Error('本机素材库不可用（可能处于隐私模式或浏览器不支持 IndexedDB）');
+      }
+      await reloadSceneAssets();
+      const ref: SceneImageRef = { kind: 'asset', id: record.id };
+      if (role === 'background') {
+        selectSceneBackground(ref);
+        setSceneStatus(`已导入背景「${record.name}」，刷新页面后仍然在。`, 'ok');
+      } else {
+        toggleSceneElement(ref);
+        const how =
+          processed.processed === 'keyed'
+            ? '，已自动抠掉纯色底'
+            : processed.processed === 'add'
+              ? '，按发光叠加显示（透明底 PNG 可保留原样）'
+              : '';
+        setSceneStatus(`已导入元素「${record.name}」${how}。`, 'ok');
+      }
+    } catch (e) {
+      setSceneStatus(e instanceof Error ? e.message : '素材导入失败', 'err');
+    }
+  }
+
+  // —— 参数滑杆 ——
+  type SceneNumberKey = 'density' | 'trail' | 'spectrum' | 'jitter' | 'glow' | 'speed';
+  const sceneSliderSync: Array<() => void> = [];
+
+  /** 参数变化只影响绘制：落库 + 重画即可，不必重建 chips */
+  function makeSceneSlider(
+    label: string,
+    key: SceneNumberKey,
+    min: number,
+    max: number,
+    fmt: (v: number) => string,
+  ): HTMLElement {
+    const valueEl = h('span', { class: 'font-mono text-[11px] text-[var(--fg-muted)]' });
+    const input = h('input', {
+      type: 'range',
+      min: String(min),
+      max: String(max),
+      step: '0.05',
+      class: 'w-full accent-[var(--accent)]',
+      'aria-label': label,
+      oninput: (e) => {
+        const v = Number((e.target as HTMLInputElement).value);
+        updateOptions(() => {
+          opts.scene[key] = v;
+        });
+        valueEl.textContent = fmt(v);
+        paintSceneStyleChips();
+      },
+    }) as HTMLInputElement;
+    const sync = (): void => {
+      const v = opts.scene[key];
+      input.value = String(v);
+      valueEl.textContent = fmt(v);
+    };
+    sceneSliderSync.push(sync);
+    return h('div', { class: 'space-y-1' }, [
+      h('div', { class: 'flex items-center justify-between' }, [
+        h('span', { class: 'text-xs text-[var(--fg-muted)]', textContent: label }),
+        valueEl,
+      ]),
+      input,
+    ]);
+  }
+
+  // —— 样式资产（本机记忆） ——
+  const sceneStyleWrap = h('div', { class: 'hidden flex-wrap gap-2' }, []);
+  let sceneStyleButtons = new Map<string, HTMLButtonElement>();
+
+  /** 样式「指纹」：素材选择 / 摆放 / 参数 / 唱片显隐完全一致才算同一个 */
+  function sceneSignature(s: SceneOptions, showDisc: boolean): string {
+    return JSON.stringify([
+      s.background,
+      s.elements.map((e) => [e.kind, e.id, e.anchor]),
+      s.density,
+      s.trail,
+      s.spectrum,
+      s.jitter,
+      s.glow,
+      s.speed,
+      showDisc,
+    ]);
+  }
+
+  function paintSceneStyleChips(activeId?: string): void {
+    const items = loadSceneStyles();
+    const sig = sceneSignature(opts.scene, opts.showDisc);
+    for (const [id, btn] of sceneStyleButtons) {
+      const st = items.find((it) => it.id === id);
+      const active = id === activeId || (!!st && sceneSignature(st.scene, st.showDisc) === sig);
+      paintChip(btn, active && isSceneVisualizer(opts.visualizer));
+    }
+  }
+
+  function rebuildSceneStyleChips(): void {
+    sceneStyleWrap.replaceChildren();
+    const items = loadSceneStyles();
+    sceneStyleWrap.classList.toggle('hidden', items.length === 0);
+    sceneStyleWrap.classList.toggle('!flex', items.length > 0);
+    sceneStyleButtons = new Map();
+    for (const st of items) {
+      const btn = h(
+        'button',
+        {
+          type: 'button',
+          'data-scene-style-id': st.id,
+          class: sceneChipCls,
+          title: `套用频谱样式资产：${st.name}（流星雨 + 素材 + 参数 + 唱片显隐）`,
+          onclick: () => applySceneStyle(st),
+        },
+        [h('span', { textContent: '🌟' }), h('span', { textContent: st.name })],
+      ) as HTMLButtonElement;
+      sceneStyleButtons.set(st.id, btn);
+      sceneStyleWrap.append(
+        withDeleteBadge(btn, `删除样式资产 ${st.name}`, '删除此样式资产（素材本身保留）', () => {
+          void confirmDialog(`确定删除样式资产「${st.name}」吗？（用到的素材会保留）`, {
+            title: '删除样式资产',
+            danger: true,
+            confirmText: '删除',
+          }).then((ok) => {
+            if (!ok) return;
+            removeSceneStyle(st.id);
+            rebuildSceneStyleChips();
+            setSceneStatus(`已删除样式资产「${st.name}」。`, 'ok');
+          });
+        }),
+      );
+    }
+    paintSceneStyleChips();
+  }
+
+  /** 套用样式资产：切到流星雨 + 恢复素材 / 参数 / 唱片显隐（已删除的素材自动跳过） */
+  function applySceneStyle(st: SceneStyle): void {
+    const ids = sceneAssetList ? new Set(sceneAssetList.map((r) => r.id)) : null;
+    updateOptions(() => {
+      opts.visualizer = 'meteors';
+      opts.scene = pruneSceneAssets(cloneScene(st.scene), ids);
+      opts.showDisc = st.showDisc;
+    });
+    visualizerSeg.set('meteors');
+    paintVizChips();
+    rebuildSceneChips();
+    syncSceneUI();
+    void refreshSceneImages();
+    paintSceneStyleChips(st.id);
+    setSceneStatus(`已套用样式资产「${st.name}」。`, 'ok');
+  }
+
+  /** 把当前场景（素材 + 参数 + 唱片显隐）命名保存 */
+  function openSaveSceneStyleDialog(): void {
+    const dlg = createDialog({
+      panelClass: 'max-w-sm',
+      label: '存为频谱样式资产',
+      closeOnBackdrop: false,
+    });
+    const nameInput = h('input', {
+      type: 'text',
+      maxlength: '12',
+      value: `我的星夜 ${loadSceneStyles().length + 1}`,
+      class:
+        'w-full rounded-md border border-[var(--border)] bg-[var(--bg)] px-3 py-1.5 text-sm text-[var(--fg)] outline-none focus:border-[var(--accent)]',
+      'aria-label': '样式名称',
+    }) as HTMLInputElement;
+    const save = (): void => {
+      const name = nameInput.value.trim().slice(0, 12) || '我的流星夜空';
+      const items = addSceneStyle(name, opts.scene, opts.showDisc);
+      const saved = items.find((it) => it.name.trim() === name);
+      dlg.close();
+      rebuildSceneStyleChips();
+      if (saved) paintSceneStyleChips(saved.id);
+      setSceneStatus(`已存为样式资产「${name}」，下次打开仍在；可随时套用或删除。`, 'ok');
+    };
+    nameInput.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') save();
+    });
+    dlg.body.append(
+      h('h3', {
+        class: 'text-base font-semibold text-[var(--fg)]',
+        textContent: '存为频谱样式资产',
+      }),
+      h('p', {
+        class: 'mt-1 text-xs leading-relaxed text-[var(--fg-muted)]',
+        textContent:
+          '保存当前的背景、元素与摆放、调节参数和唱片显隐。上传的素材留在本机素材库里，换浏览器或清缓存后需要重新导入。',
+      }),
+      h('div', { class: 'mt-3' }, [nameInput]),
+      h('div', { class: 'mt-4 flex justify-end gap-2' }, [
+        h(
+          'button',
+          {
+            type: 'button',
+            class:
+              'rounded-md border border-[var(--border)] px-3 py-1.5 text-sm text-[var(--fg-muted)] hover:border-[var(--accent)] hover:text-[var(--accent)] transition-colors',
+            textContent: '取消',
+            onclick: () => dlg.close(),
+          },
+          [],
+        ),
+        h(
+          'button',
+          {
+            type: 'button',
+            class:
+              'rounded-md bg-[var(--accent)] px-4 py-1.5 text-sm font-medium text-[var(--accent-fg)] hover:opacity-90 transition-opacity',
+            textContent: '保存',
+            onclick: save,
+          },
+          [],
+        ),
+      ]),
+    );
+    dlg.open();
+    requestAnimationFrame(() => nameInput.select());
+  }
+
+  // —— 面板组装 ——
+  const hideDiscBtn = h('button', {
+    type: 'button',
+    class: sceneMiniBtnCls,
+    textContent: '隐藏唱片',
+    title: '隐藏画面中央的唱片圆盘（可在「专辑封面」下方重新打开）',
+    onclick: () => setDiscVisible(false),
+  });
+  const discHint = h(
+    'p',
+    {
+      class: 'hidden items-center gap-2 text-[11px] leading-relaxed text-[var(--fg-muted)]',
+    },
+    ['唱片圆盘还显示着：流星夜空建议隐藏，画面更开阔、歌词居中。', hideDiscBtn],
+  );
+  const sceneUploadBtnCls = sceneMiniBtnCls;
+  const scenePanel = h(
+    'div',
+    {
+      class: 'hidden space-y-3 rounded-lg border border-[var(--border)] bg-[var(--bg)] p-2.5',
+    },
+    [
+      h('div', { class: 'space-y-1.5' }, [
+        h('div', { class: 'flex items-baseline justify-between gap-2' }, [
+          fieldLabel('场景背景'),
+          h('button', {
+            type: 'button',
+            class: sceneUploadBtnCls,
+            textContent: '⬆ 上传背景',
+            title: '用自己的图片做夜空背景（JPG / PNG / WebP），只保存在本机',
+            onclick: () => sceneBgInput.click(),
+          }),
+        ]),
+        sceneBgWrap,
+        sceneBgInput,
+        lightThemeHint,
+      ]),
+      h('div', { class: 'space-y-1.5' }, [
+        h('div', { class: 'flex items-baseline justify-between gap-2' }, [
+          fieldLabel('元素贴图'),
+          h('button', {
+            type: 'button',
+            class: sceneUploadBtnCls,
+            textContent: '⬆ 上传元素',
+            title: '云朵 / 星芒 / 光雾等贴图：透明底直接用，纯色底自动抠像，其余按发光叠加',
+            onclick: () => sceneElInput.click(),
+          }),
+        ]),
+        sceneElWrap,
+        sceneSelectedWrap,
+        sceneElInput,
+        h('p', {
+          class: 'text-[10px] leading-relaxed text-[var(--fg-muted)]',
+          textContent:
+            '元素会缓慢漂移、亮度随音乐呼吸。上传的图片只保存在本机浏览器，不会上传服务器。',
+        }),
+      ]),
+      h('div', { class: 'grid grid-cols-1 gap-x-4 gap-y-2 sm:grid-cols-2' }, [
+        makeSceneSlider('流星密度（踩鼓点出现）', 'density', 0.2, 2.5, (v) => `${v.toFixed(2)}×`),
+        makeSceneSlider('尾迹长度', 'trail', 0.3, 2.5, (v) => `${v.toFixed(2)}×`),
+        makeSceneSlider(
+          '频谱联动（拖尾随频段起伏）',
+          'spectrum',
+          0,
+          1,
+          (v) => `${Math.round(v * 100)}%`,
+        ),
+        makeSceneSlider('随节拍抖动', 'jitter', 0, 1, (v) => `${Math.round(v * 100)}%`),
+        makeSceneSlider('发光强度', 'glow', 0, 1.5, (v) => `${Math.round(v * 100)}%`),
+        makeSceneSlider(
+          '速度感应（随能量加减速）',
+          'speed',
+          0,
+          1,
+          (v) => `${Math.round(v * 100)}%`,
+        ),
+      ]),
+      h('div', { class: 'space-y-1.5' }, [
+        h('div', { class: 'flex flex-wrap items-center gap-2' }, [
+          h('button', {
+            type: 'button',
+            class: sceneMiniBtnCls,
+            textContent: '💾 存为样式资产',
+            title: '把当前的背景、元素、参数与唱片显隐存成一条本机记忆，之后一键套用',
+            onclick: openSaveSceneStyleDialog,
+          }),
+          h('span', {
+            class: 'text-[10px] text-[var(--fg-muted)]',
+            textContent: '素材 + 参数整套记忆在本机，随时套用',
+          }),
+        ]),
+      ]),
+      discHint,
+      sceneStatus,
+    ],
+  );
+
+  /** 唱片显隐（与高级选项里的「旋转」开关联动） */
+  function setDiscVisible(show: boolean): void {
+    updateOptions(() => (opts.showDisc = show));
+    syncDiscUI();
+  }
+
+  function syncDiscUI(): void {
+    discInput.checked = opts.showDisc;
+    coverSpinInput.disabled = !opts.showDisc;
+    discHint.classList.toggle('hidden', !opts.showDisc || !isSceneVisualizer(opts.visualizer));
+    discHint.classList.toggle('flex', opts.showDisc && isSceneVisualizer(opts.visualizer));
+  }
+
+  /** 流星雨面板显隐 + 控件回填（可视化样式 / 画幅变化时调用） */
+  function syncSceneUI(): void {
+    const on = isSceneVisualizer(opts.visualizer);
+    scenePanel.classList.toggle('hidden', !on);
+    for (const sync of sceneSliderSync) sync();
+    rebuildSceneSelected();
+    syncDiscUI();
+    syncSceneHints();
+  }
 
   const lyricSeg = makeSegment<LyricModeId>(
     LYRIC_MODES.map((m) => ({ id: m.id, label: m.label, hint: m.hint })),
@@ -2512,6 +3314,7 @@ function render(): void {
     outroSeg.set(opts.outroAnim);
     coverStyleSeg.set(opts.coverStyle);
     refreshLyricVisibility();
+    syncSceneUI(); // 流星雨面板 / 唱片显隐 / 场景提示跟随方案切换
     accentColorInput.value = resolveTheme(opts.theme).accent;
     rebuildVisualizerChips();
     rebuildStyleChips();
@@ -2683,6 +3486,12 @@ function render(): void {
       { title: '开始生成视频', confirmText: '开始生成' },
     );
     if (!ok) return;
+    // 等离线节奏分析落地（选歌后约 1 秒内完成）：流星与 AI 频谱依赖它，保证成片逐帧一致
+    if (featuresPending) {
+      statusEl.textContent = '正在分析音乐节奏…';
+      await featuresPending;
+    }
+    if (!audio || recording) return;
     if (playing) stopPreview(false);
     statusEl.textContent = '';
     downloadWrap.classList.add('hidden');
@@ -2783,6 +3592,7 @@ function render(): void {
           lyricPicker.wrap,
           bgPicker.wrap,
           coverPicker.wrap,
+          discRow,
         ]),
         h('div', { class: 'border-t border-[var(--border)]' }, []),
         row('画面比例', aspectSeg.wrap),
@@ -2794,6 +3604,8 @@ function render(): void {
           ]),
           visualizerSeg.wrap,
           customVizWrap,
+          sceneStyleWrap,
+          scenePanel,
         ]),
         h('div', { class: 'space-y-3' }, [
           fieldLabel('歌词显示'),
@@ -2880,6 +3692,12 @@ function render(): void {
   rebuildActorChips();
   void rebuildAssetChips();
   void refreshActorAsset(); // 内置精灵/上传素材异步载入后补画一帧
+  coverSpinInput.disabled = !opts.showDisc;
+  rebuildSceneChips();
+  rebuildSceneStyleChips();
+  syncSceneUI();
+  void reloadSceneAssets(); // 我的场景素材列表读出后再重建一次 chips
+  void refreshSceneImages(); // 流星雨场景素材异步载入后补画一帧
 }
 
 /** 时长档位下拉 */

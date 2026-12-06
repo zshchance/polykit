@@ -18,6 +18,7 @@ import { h } from '@/core/components/element';
 import { createCopyButton } from '@/core/components/CopyButton';
 import { createAiRunner, extractCodeBlock } from '@/core/ai/ai-assist';
 
+import { createFeatureQuery } from './audio-features';
 import {
   COVER_STYLES,
   INTRO_ANIMS,
@@ -37,6 +38,7 @@ import {
   scanActorCode,
 } from './custom-progress-actors';
 import {
+  DEMO_LOOP_SEC,
   addCustomVisualizer,
   buildVisualizerPrompt,
   compileVisualizerForPreview,
@@ -44,6 +46,7 @@ import {
   invalidateVisualizerCache,
   parseVisualizerAIOutput,
   syntheticBands,
+  syntheticFeatures,
 } from './custom-visualizers';
 import { addCustomStyle, buildStylePrompt, parseStyleAIOutput } from './custom-styles';
 
@@ -102,6 +105,9 @@ const DEMO_W = 480;
 const DEMO_H = 270;
 /** 演播画布里的封面盘几何（对齐 renderer.layoutOf 横版比例） */
 const DEMO_LAYOUT = { coverCx: DEMO_W / 2, coverCy: DEMO_H * 0.36, coverR: DEMO_H * 0.17 };
+
+/** 演播用的离线特征查询：合成节拍（与演播的合成频谱同步），让 fx.pulse / fx.onsets 在演播里就有反应 */
+const DEMO_FX = createFeatureQuery(syntheticFeatures());
 
 /** 演播底图：主题渐变 + 封面盘占位圆（频谱画在其上，接近真实画面层次） */
 function drawDemoBase(ctx: CanvasRenderingContext2D, theme: Theme): void {
@@ -356,10 +362,11 @@ export function createAiDialogs(deps: SongVideoAiDialogsDeps): SongVideoAiDialog
             S: DEMO_H,
             bands,
             wave,
-            t,
-            dur: 180,
+            t: t % DEMO_LOOP_SEC,
+            dur: DEMO_LOOP_SEC,
             theme,
-            layout: DEMO_LAYOUT,
+            layout: { ...DEMO_LAYOUT, disc: true },
+            fx: DEMO_FX,
           });
         },
         () => flashError('代码运行中断（守卫已停用）——请检查后重试或重新生成。'),
