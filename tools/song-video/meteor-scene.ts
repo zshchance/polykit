@@ -10,9 +10,10 @@
  *   能量  → 速度（位移积分）、拖尾长度、整体亮度
  *   低频  → 流星头部炫光脉冲、地平线辉光
  *   高频  → 拖尾垂直颤动（抖动）、星星闪烁
- *   频段  → 拖尾各段粗细 = 对应频段能量：拖尾本身就是一条频谱
+ *   频段  → 微流星诞生概率、主彗星光丝亮度与拖尾各段粗细
  *
- * 发光元素一律用 lighter（加色）叠加，靠多层描边伪造辉光，不用大面积 shadowBlur。
+ * 三层绘制：微流星只画短光痕；中景用少量几何辉光；主彗星用千问黑底光焰，
+ * 按真实头尾向量旋转缩放。后者有缓存纹理与程序回退，不用大面积 shadowBlur。
  */
 
 import { idleEnergy, sampleCurve, sampleFeatureBand, type AudioFeatures } from './audio-features';
@@ -42,8 +43,9 @@ export interface MeteorSceneFrame {
   theme: Theme;
 }
 
-/** 拖尾采样点数：足以表现平滑的频段起伏与颤动，又不拖慢绘制 */
-const TRAIL_POINTS = 48;
+/** 主彗星 / 普通流星的拖尾采样点数；微流星直接画短光痕 */
+const TRAIL_POINTS = 64;
+const REGULAR_POINTS = 20;
 const TAU = Math.PI * 2;
 const clamp01 = (v: number): number => (v < 0 ? 0 : v > 1 ? 1 : v);
 
@@ -102,14 +104,16 @@ function rgba(hex: string, a: number): string {
   return `rgba(${r},${g},${b},${clamp01(a).toFixed(3)})`;
 }
 
-/** 两个 hex 颜色按 t 混合（返回 rgb() 字符串） */
+/** 两个 hex 颜色按 t 混合；仍返回 hex，保证能继续交给 rgba() 加透明度 */
 function mix(a: string, b: string, t: number): string {
   const x = rgbOf(a);
   const y = rgbOf(b);
   const k = clamp01(t);
-  return `rgb(${Math.round(x[0] + (y[0] - x[0]) * k)},${Math.round(x[1] + (y[1] - x[1]) * k)},${Math.round(
-    x[2] + (y[2] - x[2]) * k,
-  )})`;
+  const channel = (i: number): string =>
+    Math.round(x[i]! + (y[i]! - x[i]!) * k)
+      .toString(16)
+      .padStart(2, '0');
+  return `#${channel(0)}${channel(1)}${channel(2)}`;
 }
 
 /** 拖尾从尾到头的光丝配色（蓝 → 紫 → 品红 → 粉 → 青） */
@@ -295,9 +299,9 @@ function drawStars(ctx: CanvasRenderingContext2D, f: MeteorSceneFrame, treble: n
     ctx.beginPath();
     ctx.arc(x, y, r, 0, TAU);
     ctx.fill();
-    if (big > 0.93) {
-      // 最亮的一批带四芒
-      const len = r * (6 + 3 * tw);
+    if (big > 0.975) {
+      // 极少数亮星带短四芒，避免与频谱流星争夺视线
+      const len = r * (4 + 2 * tw);
       ctx.globalAlpha = Math.min(1, a * 0.55);
       ctx.strokeStyle = '#dff3ff';
       ctx.lineWidth = Math.max(0.6, r * 0.35);
@@ -373,8 +377,9 @@ function fillTrailBand(
   ny: number,
   k: number,
   capAngle: number | null,
+  points: number,
 ): void {
-  let last = TRAIL_POINTS - 1;
+  let last = points - 1;
   while (last > 1 && halfW[last]! * k < 0.4) last--;
   ctx.beginPath();
   for (let i = 0; i <= last; i++) {
@@ -402,46 +407,320 @@ function fillTrailBand(
 }
 
 /**
- * 辉光层数与最外层宽度（拖尾半厚的倍数）。由宽到窄层层叠加，透明度按平滑衰减分配，
- * 叠出边缘柔和、随拖尾收束的光管。
- *
- * 为什么不用渐变贴图沿中心线铺：贴图要缩放采样，每次绘制比纯几何填充贵一个数量级，
- * 一屏流星每帧近两千次就是上百毫秒；同样的画面用收束多边形只要几毫秒，
- * 预览与录制（CPU / GPU 光栅化）都稳。
+ * 辉光由宽到窄层层叠加，透明度按平滑步进的累积差分配。
+ * 主彗星用更宽更多层，普通流星只保留少量薄光；不使用昂贵的逐流星 shadowBlur。
  */
-const GLOW_LAYERS = 12;
-const GLOW_SPREAD = 2.6;
-/** 各层透明度占比（累加为 1）：累积曲线是平滑步进，贴着主体最亮、向外柔和归零 */
-const GLOW_PROFILE: readonly number[] = (() => {
-  const cum = (u: number): number => {
-    const s = (u - 1) / (GLOW_SPREAD - 1);
-    return 1 - s * s * (3 - 2 * s);
-  };
-  const out: number[] = [];
-  for (let n = 1; n <= GLOW_LAYERS; n++) {
-    const uPrev = GLOW_SPREAD - ((GLOW_SPREAD - 1) * (n - 1)) / GLOW_LAYERS;
-    const u = GLOW_SPREAD - ((GLOW_SPREAD - 1) * n) / GLOW_LAYERS;
-    out.push(cum(uPrev) - cum(u));
-  }
-  return out;
-})();
+function glowCum(u: number, spread: number): number {
+  const s = (u - 1) / (spread - 1);
+  return 1 - s * s * (3 - 2 * s);
+}
 
-/** 拖尾辉光：peak 是贴着主体边缘的累积透明度；capAngle 见 fillTrailBand */
 function drawGlow(
   ctx: CanvasRenderingContext2D,
   nx: number,
   ny: number,
   peak: number,
   capAngle: number,
+  points: number,
+  spread: number,
+  layers: number,
 ): void {
-  for (let n = 1; n <= GLOW_LAYERS; n++) {
-    const u = GLOW_SPREAD - ((GLOW_SPREAD - 1) * n) / GLOW_LAYERS;
-    ctx.globalAlpha = peak * GLOW_PROFILE[n - 1]!;
-    fillTrailBand(ctx, nx, ny, u, capAngle);
+  let prev = spread;
+  for (let n = 1; n <= layers; n++) {
+    const u = spread - ((spread - 1) * n) / layers;
+    ctx.globalAlpha = peak * (glowCum(prev, spread) - glowCum(u, spread));
+    fillTrailBand(ctx, nx, ny, u, capAngle, points);
+    prev = u;
   }
 }
 
-function drawMeteor(
+const HERO_TEXTURES = new Map<CanvasImageSource, { cv: HTMLCanvasElement; width: number }>();
+
+/** 缓存目标尺寸的整数倍纹理；每帧只做轻微形变，不重复缩小 1600px 原图。 */
+function heroTexture(img: CanvasImageSource, w: number, h: number, len: number) {
+  const width = Math.max(64, 2 ** Math.ceil(Math.log2(Math.max(64, len * 1.8))));
+  let cached = HERO_TEXTURES.get(img);
+  if (!cached || cached.width !== width) {
+    const cv = document.createElement('canvas');
+    cv.width = width;
+    cv.height = Math.max(1, Math.round((width * h) / w));
+    const c = cv.getContext('2d');
+    if (!c) return null;
+    c.imageSmoothingEnabled = true;
+    c.imageSmoothingQuality = 'high';
+    c.drawImage(img, 0, 0, cv.width, cv.height);
+    cached = { cv, width };
+    HERO_TEXTURES.set(img, cached);
+  }
+  return cached.cv;
+}
+
+/** 千问黑底光焰：按真实头尾向量对齐，只给主彗星用；音乐继续控制形变与透明度。 */
+function drawHeroSprite(
+  ctx: CanvasRenderingContext2D,
+  m: Meteor,
+  f: MeteorSceneFrame,
+  audioT: number | null,
+  music: MusicState,
+  vx: number,
+  vy: number,
+  len: number,
+): void {
+  const sprite = f.images?.hero;
+  if (!sprite) return;
+  const texture = heroTexture(sprite.img, sprite.w, sprite.h, len);
+  if (!texture) return;
+  const w = texture.width;
+  const h = texture.height;
+  // 原图头 / 尾参考点（归一化）：头部在白青亮核，尾部取光焰主方向而非最远碎光。
+  const hx = w * 0.259;
+  const hy = h * 0.713;
+  const sx = w * 0.88 - hx;
+  const sy = h * 0.27 - hy;
+  const sourceAngle = Math.atan2(sy, sx);
+  const sourceLength = Math.hypot(sx, sy);
+  const scale = len / sourceLength;
+  const bandCount = f.features?.bandCount ?? 24;
+  const band = Math.min(bandCount - 1, Math.floor(m.seed * bandCount));
+  const spectral =
+    f.features && audioT !== null && audioT >= 0 && audioT <= f.features.duration
+      ? sampleFeatureBand(f.features, audioT, band)
+      : idleEnergy(f.tc);
+  const jitter =
+    f.scene.jitter *
+    (0.012 * music.high * Math.sin(f.tc * 37 + m.seed * TAU) +
+      0.005 * Math.sin(f.tc * 2.1 + m.seed * 9));
+  const base =
+    ctx.globalAlpha *
+    pose.alpha *
+    (0.78 + 0.28 * music.energy + 0.12 * f.scene.spectrum * spectral);
+
+  ctx.save();
+  ctx.globalCompositeOperation = 'lighter';
+  ctx.globalAlpha = Math.min(1, base);
+  ctx.translate(pose.headX, pose.headY);
+  ctx.rotate(Math.atan2(vy, vx) - sourceAngle + jitter);
+  ctx.scale(
+    scale * (1 + 0.05 * music.low),
+    scale * (0.9 + 0.18 * music.high + 0.12 * f.scene.spectrum * spectral),
+  );
+  ctx.drawImage(texture, -hx, -hy, w, h);
+  ctx.restore();
+}
+
+/** 主彗星：小亮核、向后展开的彩色尾焰、独立发散光丝与分叉；同屏最多两颗。 */
+function drawHeroMeteor(
+  ctx: CanvasRenderingContext2D,
+  m: Meteor,
+  f: MeteorSceneFrame,
+  audioT: number | null,
+  music: MusicState,
+): void {
+  const { S, tc, scene, theme } = f;
+  const vx = pose.tailX - pose.headX;
+  const vy = pose.tailY - pose.headY;
+  const len = Math.hypot(vx, vy);
+  if (len < 2) return;
+  const nx = -vy / len;
+  const ny = vx / len;
+  if (f.images?.hero && scene.glow > 0) {
+    drawHeroSprite(ctx, m, f, audioT, music, vx, vy, len);
+    return;
+  }
+  const capAngle = Math.atan2(-vy, -vx);
+  const bandCount = f.features?.bandCount ?? 24;
+  const specMix = scene.spectrum * (0.7 + 0.5 * m.strength);
+  const jitterAmp = S * 0.0035 * scene.jitter * (0.25 + 0.75 * music.high);
+
+  for (let i = 0; i < TRAIL_POINTS; i++) {
+    const q = i / (TRAIL_POINTS - 1);
+    const off =
+      jitterAmp * Math.pow(q, 1.6) * Math.sin(tc * 31 + q * 8 + m.seed * TAU) +
+      S * 0.004 * scene.jitter * q * q * Math.sin(tc * 1.7 + m.seed * 9.1);
+    centerX[i] = pose.headX + vx * q + nx * off;
+    centerY[i] = pose.headY + vy * q + ny * off;
+    const band = trailBand(f, audioT, q, q * (bandCount - 1));
+    // 只让频段轻微呼吸轮廓；明显的频谱响应放在光丝亮度，避免尾焰变成波浪边香肠。
+    const plume = Math.pow(Math.sin(Math.PI * q), 0.82) * (0.65 + 0.35 * q);
+    halfW[i] = m.size * (0.07 * Math.exp(-q * 18) + (0.09 + 0.12 * specMix * band) * plume);
+  }
+
+  const base = ctx.globalAlpha * pose.alpha * (0.82 + 0.35 * music.energy);
+  const cool = mix('#9cf7ff', theme.accent, 0.18);
+  const mid = mix('#3276f2', theme.accent, 0.12);
+  const tailA = m.seed < 0.5 ? '#6638ed' : '#913cef';
+  const tailB = m.seed < 0.5 ? '#f52da9' : '#f14f91';
+
+  ctx.save();
+  ctx.globalCompositeOperation = 'lighter';
+  ctx.lineCap = 'round';
+  ctx.lineJoin = 'round';
+
+  if (scene.glow > 0) {
+    const halo = ctx.createLinearGradient(pose.headX, pose.headY, pose.tailX, pose.tailY);
+    halo.addColorStop(0, rgba('#bfffff', 0.9));
+    halo.addColorStop(0.18, rgba(cool, 0.82));
+    halo.addColorStop(0.42, rgba(mid, 0.74));
+    halo.addColorStop(0.7, rgba(tailA, 0.68));
+    halo.addColorStop(0.92, rgba(tailB, 0.42));
+    halo.addColorStop(1, rgba(tailB, 0));
+    ctx.fillStyle = halo;
+    drawGlow(ctx, nx, ny, base * 0.3 * Math.min(1.5, scene.glow), capAngle, TRAIL_POINTS, 9.2, 18);
+    drawGlow(ctx, nx, ny, base * 0.38 * Math.min(1.5, scene.glow), capAngle, TRAIL_POINTS, 3.2, 8);
+  }
+
+  // 默认主体由两层柔光构成，没有硬边实体带；关闭辉光时才退回这条实体轮廓。
+  const body = ctx.createLinearGradient(pose.headX, pose.headY, pose.tailX, pose.tailY);
+  body.addColorStop(0, rgba('#fffdf4', base * 0.9));
+  body.addColorStop(0.035, rgba(cool, base * 0.95));
+  body.addColorStop(0.2, rgba(mid, base * 0.9));
+  body.addColorStop(0.5, rgba(tailA, base * 0.88));
+  body.addColorStop(0.8, rgba(tailB, base * 0.78));
+  body.addColorStop(1, rgba(tailB, 0));
+  if (scene.glow <= 0) {
+    ctx.globalCompositeOperation = 'source-over';
+    ctx.globalAlpha = 1;
+    ctx.fillStyle = body;
+    fillTrailBand(ctx, nx, ny, 1, capAngle, TRAIL_POINTS);
+  }
+  ctx.globalCompositeOperation = 'lighter';
+
+  // 靠头的短白芯，绝不贯穿整条彩色尾迹。
+  const core = ctx.createLinearGradient(pose.headX, pose.headY, pose.tailX, pose.tailY);
+  core.addColorStop(0, rgba('#ffffff', base * 0.72));
+  core.addColorStop(0.06, rgba('#e9ffff', base * 0.38));
+  core.addColorStop(0.18, rgba(cool, 0));
+  core.addColorStop(1, rgba(cool, 0));
+  ctx.strokeStyle = core;
+  ctx.globalAlpha = 1;
+  strokeTrail(ctx, 0, Math.floor(TRAIL_POINTS * 0.18), nx, ny, 0, m.size * 0.1);
+
+  // 彩色主光丝用正常混合保住饱和度；若全部加色，深蓝天空上也会很快叠成白色。
+  ctx.globalCompositeOperation = 'source-over';
+  const heroFilaments = ['#3c9dff', '#7145f5', '#ef36bd', '#ff70c5', '#55e6f5', '#9b5cff'];
+  const filaments = 6;
+  for (let k = 0; k < filaments; k++) {
+    const u1 = hash01(k + m.key * 13, 31.7);
+    const u2 = hash01(k + m.key * 13, 41.1);
+    const from = Math.floor((0.015 + 0.045 * u1) * (TRAIL_POINTS - 1));
+    const to = Math.max(from + 3, Math.floor((0.7 + 0.3 * u2) * (TRAIL_POINTS - 1)));
+    const color = heroFilaments[(k + Math.floor(m.seed * 5)) % heroFilaments.length]!;
+    const g = ctx.createLinearGradient(pose.headX, pose.headY, pose.tailX, pose.tailY);
+    g.addColorStop(0, rgba(cool, 0.9));
+    g.addColorStop(0.22, rgba(color, 0.8));
+    g.addColorStop(0.72, rgba(color, 0.5));
+    g.addColorStop(1, rgba(color, 0));
+    ctx.strokeStyle = g;
+    ctx.lineWidth = Math.max(0.55, m.size * (0.035 + 0.055 * u2));
+    const bandQ = 0.24 + 0.07 * k;
+    const bandEnergy =
+      scene.spectrum === 0 ? 0.5 : trailBand(f, audioT, bandQ, bandQ * (bandCount - 1));
+    ctx.globalAlpha = base * (0.2 + 0.5 * bandEnergy) * (0.7 + 0.3 * u1);
+    ctx.beginPath();
+    for (let i = from; i <= to; i++) {
+      const q = i / (TRAIL_POINTS - 1);
+      const fan = (k - (filaments - 1) / 2) * m.size * 1.45 * Math.pow(q, 1.3);
+      const wave = m.size * 0.18 * q * Math.sin(tc * 3.1 + q * 9 + u1 * TAU);
+      const x = centerX[i]! + nx * (fan + wave);
+      const y = centerY[i]! + ny * (fan + wave);
+      if (i === from) ctx.moveTo(x, y);
+      else ctx.lineTo(x, y);
+    }
+    ctx.stroke();
+  }
+
+  // 2–4 条从尾焰中段分离的分叉，发散量比主光丝更大、更淡。
+  ctx.globalCompositeOperation = 'lighter';
+  const branches = 2 + Math.floor(m.seed * 3);
+  for (let k = 0; k < branches; k++) {
+    const u1 = hash01(k + m.key * 19, 111.3);
+    const u2 = hash01(k + m.key * 19, 121.7);
+    const fromQ = 0.18 + 0.38 * u1;
+    const from = Math.floor(fromQ * (TRAIL_POINTS - 1));
+    const to = Math.max(from + 3, Math.floor((0.74 + 0.26 * u2) * (TRAIL_POINTS - 1)));
+    const sign = k % 2 === 0 ? 1 : -1;
+    const color = k % 3 === 0 ? '#7df3ff' : k % 3 === 1 ? '#a875ff' : '#ff6fcf';
+    const g = ctx.createLinearGradient(pose.headX, pose.headY, pose.tailX, pose.tailY);
+    g.addColorStop(0, rgba(color, 0));
+    g.addColorStop(Math.min(0.7, fromQ), rgba(color, 0.7));
+    g.addColorStop(1, rgba(tailB, 0));
+    ctx.strokeStyle = g;
+    ctx.lineWidth = Math.max(0.5, m.size * (0.04 + 0.035 * u2));
+    ctx.globalAlpha = base * 0.48;
+    ctx.beginPath();
+    for (let i = from; i <= to; i++) {
+      const q = i / (TRAIL_POINTS - 1);
+      const d = q - fromQ;
+      const spread = sign * m.size * (3.2 + 2.4 * u2) * Math.pow(Math.max(0, d), 1.15);
+      const x = centerX[i]! + nx * spread;
+      const y = centerY[i]! + ny * spread;
+      if (i === from) ctx.moveTo(x, y);
+      else ctx.lineTo(x, y);
+    }
+    ctx.stroke();
+  }
+
+  // 白青彗核保持小而锐利，宽光晕留给彩色尾焰。
+  if (scene.glow > 0) {
+    const gs = m.size * (3.8 + 1.2 * music.low) * scene.glow;
+    ctx.globalAlpha = base * 0.65;
+    ctx.drawImage(glowSprite(cool), pose.headX - gs / 2, pose.headY - gs / 2, gs, gs);
+  }
+  ctx.globalAlpha = base;
+  ctx.fillStyle = '#fffef7';
+  ctx.beginPath();
+  ctx.arc(pose.headX, pose.headY, m.size * 0.18, 0, TAU);
+  ctx.fill();
+
+  // 少量碎光随尾焰向外扩散，不画整齐的大光珠。
+  for (let j = 0; j < 22; j++) {
+    const u1 = hash01(j + m.key * 17, 81.1);
+    const u2 = hash01(j + m.key * 17, 91.7);
+    const u3 = hash01(j + m.key * 17, 97.3);
+    const life = (tc * (0.35 + 0.5 * u1) + u2) % 1;
+    const q = 0.12 + 0.78 * life;
+    const idx = Math.min(TRAIL_POINTS - 1, Math.floor(q * (TRAIL_POINTS - 1)));
+    const lateral = (u3 - 0.5) * m.size * 8 * Math.pow(q, 1.25);
+    const x = centerX[idx]! + nx * lateral;
+    const y = centerY[idx]! + ny * lateral;
+    const r = Math.max(0.35, m.size * (0.035 + 0.055 * u1) * (1 - life));
+    ctx.globalAlpha = base * (1 - life) * 0.6;
+    ctx.fillStyle = j % 5 === 0 ? '#e8ffff' : j % 3 === 0 ? tailA : tailB;
+    ctx.beginPath();
+    ctx.arc(x, y, r, 0, TAU);
+    ctx.fill();
+  }
+  ctx.restore();
+}
+
+/** 微流星：单条细短光痕，没有白核、光珠、星芒、光晕贴图或分叉。 */
+function drawMicroMeteor(
+  ctx: CanvasRenderingContext2D,
+  m: Meteor,
+  f: MeteorSceneFrame,
+  audioT: number | null,
+): void {
+  const energy =
+    f.features && audioT !== null && m.band >= 0 && audioT <= f.features.duration
+      ? sampleFeatureBand(f.features, audioT, m.band)
+      : idleEnergy(f.tc) * 0.7;
+  const base = ctx.globalAlpha * pose.alpha * (0.45 + 0.55 * energy);
+  const colors = ['#9fc7ff', '#a9b6ff', '#c1b3ff', '#83d9ff', '#e0b6ef'];
+  const color = colors[m.band % colors.length] ?? colors[0]!;
+  ctx.save();
+  ctx.globalCompositeOperation = 'lighter';
+  ctx.lineCap = 'round';
+  ctx.strokeStyle = color;
+  ctx.lineWidth = Math.max(0.5, m.size * (0.42 + 0.28 * energy));
+  ctx.globalAlpha = base;
+  ctx.beginPath();
+  ctx.moveTo(pose.headX, pose.headY);
+  ctx.lineTo(pose.tailX, pose.tailY);
+  ctx.stroke();
+  ctx.restore();
+}
+
+function drawRegularMeteor(
   ctx: CanvasRenderingContext2D,
   m: Meteor,
   f: MeteorSceneFrame,
@@ -462,25 +741,23 @@ function drawMeteor(
   const bandCount = f.features?.bandCount ?? 24;
 
   // —— 采样中心线与各段半厚 ——
-  const jitterAmp = S * 0.012 * scene.jitter * (0.25 + 0.75 * music.high) * (0.6 + 0.8 * m.seed);
+  const jitterAmp = S * 0.006 * scene.jitter * (0.25 + 0.75 * music.high) * (0.6 + 0.8 * m.seed);
   const specMix = scene.spectrum * (0.45 + 0.75 * m.strength);
-  for (let i = 0; i < TRAIL_POINTS; i++) {
-    const q = i / (TRAIL_POINTS - 1);
+  for (let i = 0; i < REGULAR_POINTS; i++) {
+    const q = i / (REGULAR_POINTS - 1);
     // 抖动：高频驱动的快速颤动（越靠尾越大）+ 慢速蛇形
     const off =
-      jitterAmp * Math.pow(q, 1.7) * Math.sin(tc * 44 + q * 7 + m.seed * TAU) +
-      S * 0.006 * q * q * Math.sin(tc * 2.3 + m.seed * 9.1);
+      jitterAmp * Math.pow(q, 1.7) * Math.sin(tc * 36 + q * 7 + m.seed * TAU) +
+      S * 0.003 * scene.jitter * q * q * Math.sin(tc * 2.3 + m.seed * 9.1);
     centerX[i] = pose.headX + vx * q + nx * off;
     centerY[i] = pose.headY + vy * q + ny * off;
-    // 粗细曲线：前段基本等粗（1-q² 缓降）、尾段才收尖——细长的流星痕，而不是近头就变窄的「剑刃」
-    const taper = Math.pow(1 - q * q, 0.6);
-    // 头部对应低频、尾端对应高频：整条拖尾铺开全部频段
+    // 中景是细锥形，不画鼓起的胶囊头；光焰与分叉只属于主彗星。
+    const taper = Math.pow(1 - q, 0.7);
     const band = trailBand(f, audioT, q, q * (bandCount - 1));
-    // 粗细 = 基础细身 + 频段起伏（拖尾即频谱）+ 头部一点鼓起
-    halfW[i] = m.size * ((0.36 + 0.3 * specMix * band) * taper + 0.12 * Math.exp(-q * 14));
+    halfW[i] = m.size * (0.1 + 0.18 * specMix * band) * taper;
   }
 
-  const base = ctx.globalAlpha * alpha * (0.72 + 0.45 * music.energy);
+  const base = ctx.globalAlpha * alpha * (0.72 + 0.45 * music.energy) * 0.36;
   // 每颗流星的配色：冷色随主题主色偏移，尾色按种子在「紫→品红 / 蓝→青→紫 / 粉→玫红」间选
   const cool = mix('#8ef4ff', theme.accent, 0.3);
   const [tailA, tailB] =
@@ -504,7 +781,7 @@ function drawMeteor(
     halo.addColorStop(0.7, rgba(tailB, 0.7));
     halo.addColorStop(1, rgba(tailB, 0));
     ctx.fillStyle = halo;
-    drawGlow(ctx, nx, ny, base * 0.3 * Math.min(1.5, glow), capAngle);
+    drawGlow(ctx, nx, ny, base * 0.18 * Math.min(1.5, glow), capAngle, REGULAR_POINTS, 2.2, 3);
   }
 
   // —— b. 主体：只在头部一点点是白的，随后尽快走完 青 → 蓝 → 紫 → 品红，尾部透明 ——
@@ -520,26 +797,26 @@ function drawMeteor(
   ctx.globalCompositeOperation = 'source-over';
   ctx.globalAlpha = 1;
   ctx.fillStyle = body;
-  fillTrailBand(ctx, nx, ny, 1, capAngle);
+  fillTrailBand(ctx, nx, ny, 1, null, REGULAR_POINTS);
   ctx.globalCompositeOperation = 'lighter';
 
   // —— c. 内芯：靠头的亮白细线（只到拖尾前段，后段留给彩色，免得整条发白） ——
-  const coreEnd = Math.floor(TRAIL_POINTS * 0.22);
+  const coreEnd = Math.floor(REGULAR_POINTS * 0.18);
   const core = ctx.createLinearGradient(pose.headX, pose.headY, pose.tailX, pose.tailY);
   core.addColorStop(0, rgba('#ffffff', base * 0.4));
   core.addColorStop(0.4, rgba('#eafcff', base * 0.2));
   core.addColorStop(1, rgba(cool, 0));
   ctx.strokeStyle = core;
-  strokeTrail(ctx, 0, coreEnd, nx, ny, 0, m.size * 0.42);
+  strokeTrail(ctx, 0, coreEnd, nx, ny, 0, m.size * 0.18);
 
   // —— d. 光丝：主体内几条错落的彩色细线，叠出参考图那种多股拖尾的质感 ——
-  const filaments = 3 + Math.floor(m.seed * 3);
+  const filaments = 1;
   for (let k = 0; k < filaments; k++) {
     const s1 = hash01(k + m.key * 13, 31.7);
     const s2 = hash01(k + m.key * 13, 41.1);
     const s3 = hash01(k + m.key * 13, 53.3);
-    const from = Math.floor((0.04 + 0.24 * s2) * (TRAIL_POINTS - 1));
-    const to = Math.max(from + 2, Math.floor((0.55 + 0.45 * s3) * (TRAIL_POINTS - 1)));
+    const from = Math.floor((0.04 + 0.24 * s2) * (REGULAR_POINTS - 1));
+    const to = Math.max(from + 2, Math.floor((0.55 + 0.45 * s3) * (REGULAR_POINTS - 1)));
     ctx.strokeStyle = rgba(
       FILAMENT_COLORS[(k + Math.floor(m.seed * 5)) % FILAMENT_COLORS.length]!,
       1,
@@ -548,76 +825,13 @@ function drawMeteor(
     strokeTrail(ctx, from, to, nx, ny, (s1 - 0.5) * 1.2, m.size * (0.14 + 0.2 * s2));
   }
 
-  // —— d2. 频谱光珠：拖尾每一段对应一个频段，频段越强这一节越亮越鼓——频谱在拖尾上「看得见」 ——
-  if (specMix > 0.05 && audioT !== null) {
-    const bead = ctx.createLinearGradient(pose.headX, pose.headY, pose.tailX, pose.tailY);
-    bead.addColorStop(0, rgba('#ffffff', 1));
-    bead.addColorStop(0.3, rgba(mid, 1));
-    bead.addColorStop(0.7, rgba(tailA, 1));
-    bead.addColorStop(1, rgba(tailB, 1));
-    ctx.fillStyle = bead;
-    for (let i = 2; i < TRAIL_POINTS - 1; i += 4) {
-      const q = i / (TRAIL_POINTS - 1);
-      const energy = trailBand(f, audioT, q, q * (bandCount - 1));
-      if (energy < 0.15) continue;
-      // 光珠始终收在拖尾轮廓之内（0.3-0.8 倍半厚）：是拖尾里的亮点，不是盖住画面的大光团
-      const r = halfW[i]! * (0.3 + 0.5 * energy);
-      ctx.globalAlpha = base * Math.min(1, specMix) * 0.5 * Math.pow(energy, 1.5) * (1 - q * 0.55);
-      ctx.beginPath();
-      ctx.arc(centerX[i]!, centerY[i]!, r, 0, TAU);
-      ctx.fill();
-    }
-  }
-
-  // —— e. 头部炫光：径向光斑 + 白核 + 四芒（保持紧凑，不抢拖尾的戏） ——
-  const pulse = 1 + 0.4 * music.low + 0.2 * m.strength;
-  const gs = m.size * 5.5 * Math.max(0.2, glow) * pulse;
-  ctx.globalAlpha = base * 0.95;
-  ctx.drawImage(glowSprite(cool), pose.headX - gs / 2, pose.headY - gs / 2, gs, gs);
-  ctx.globalAlpha = base;
-  ctx.fillStyle = '#ffffff';
+  // —— 普通流星没有独立亮核，只有细小的冷色头点 ——
+  ctx.globalAlpha = base * 0.7;
+  ctx.fillStyle = cool;
   ctx.beginPath();
-  ctx.arc(pose.headX, pose.headY, m.size * 0.36, 0, TAU);
+  ctx.arc(pose.headX, pose.headY, m.size * 0.1, 0, TAU);
   ctx.fill();
-  if (glow > 0) {
-    const flare = m.size * (3.4 + 2.4 * music.low) * glow;
-    ctx.strokeStyle = rgba(cool, 1);
-    ctx.lineWidth = Math.max(0.6, m.size * 0.16);
-    ctx.globalAlpha = base * 0.6;
-    ctx.beginPath();
-    ctx.moveTo(pose.headX - flare, pose.headY);
-    ctx.lineTo(pose.headX + flare, pose.headY);
-    ctx.moveTo(pose.headX, pose.headY - flare * 0.8);
-    ctx.lineTo(pose.headX, pose.headY + flare * 0.8);
-    ctx.stroke();
-    // 45° 的短芒，让闪点更「星」
-    const d = flare * 0.42;
-    ctx.globalAlpha = base * 0.32;
-    ctx.beginPath();
-    ctx.moveTo(pose.headX - d, pose.headY - d);
-    ctx.lineTo(pose.headX + d, pose.headY + d);
-    ctx.moveTo(pose.headX + d, pose.headY - d);
-    ctx.lineTo(pose.headX - d, pose.headY + d);
-    ctx.stroke();
-  }
 
-  // —— f. 火星：从头部往后散落的细小光点（确定性循环） ——
-  for (let j = 0; j < 10; j++) {
-    const u1 = hash01(j + m.key * 17, 81.1);
-    const u2 = hash01(j + m.key * 17, 91.7);
-    const u3 = hash01(j + m.key * 17, 97.3);
-    const life = (tc * (0.5 + u1) + u2) % 1;
-    const q = 0.05 + 0.55 * life;
-    const lateral = (u3 - 0.5) * m.size * 4 * (0.3 + life);
-    const x = pose.headX + vx * q + nx * lateral;
-    const y = pose.headY + vy * q + ny * lateral;
-    const r = Math.max(0.4, m.size * (0.28 - 0.16 * life) * (0.6 + 0.8 * u1));
-    ctx.globalAlpha = base * (1 - life) * 0.85;
-    ctx.fillStyle = j % 3 === 0 ? '#ffffff' : tailB;
-    ctx.beginPath();
-    ctx.arc(x, y, r, 0, TAU);
-    ctx.fill();
-  }
   ctx.restore();
 }
 
@@ -628,11 +842,11 @@ function drawHorizonGlow(ctx: CanvasRenderingContext2D, f: MeteorSceneFrame, low
   const { W, H, S } = f;
   const y = H * (H > W ? 0.87 : 0.825);
   const h = S * 0.16;
-  const a = (0.08 + 0.24 * low) * ctx.globalAlpha;
+  const a = (0.025 + 0.075 * low) * ctx.globalAlpha;
   const base = ctx.globalAlpha;
   const g = ctx.createLinearGradient(0, y - h * 0.25, 0, y + h);
-  g.addColorStop(0, rgba('#ffb36b', 0));
-  g.addColorStop(0.3, rgba('#ffb36b', a));
+  g.addColorStop(0, rgba('#8874ff', 0));
+  g.addColorStop(0.3, rgba('#cf83c8', a));
   g.addColorStop(1, rgba('#ff7ab8', 0));
   ctx.save();
   ctx.globalCompositeOperation = 'lighter';
@@ -676,6 +890,9 @@ export function drawMeteorScene(ctx: CanvasRenderingContext2D, f: MeteorSceneFra
   }
   drawStars(ctx, f, music.high);
 
+  // 地平线光先画，避免最后叠色把彩色尾焰洗白。
+  drawHorizonGlow(ctx, f, music.low);
+
   simContext.t = tc;
   simContext.audioStart = inMain ? audioStart : Infinity;
   simContext.features = features;
@@ -685,10 +902,19 @@ export function drawMeteorScene(ctx: CanvasRenderingContext2D, f: MeteorSceneFra
   simContext.S = f.S;
   simContext.level = music.level;
   collectMeteors(meteorBuf, simContext);
-  for (let i = 0; i < meteorBuf.length; i++) {
-    meteorPose(meteorBuf[i]!, tc, simContext, pose);
-    if (pose.alpha > 0.004) drawMeteor(ctx, meteorBuf[i]!, f, live ? audioT : null, music);
-  }
 
-  drawHorizonGlow(ctx, f, music.low);
+  // 明确的遮挡层级：大量微流星垫底，中景其次，主彗星最后。
+  for (let tier = 0; tier < 3; tier++) {
+    const wanted = tier === 0 ? 'micro' : tier === 1 ? 'regular' : 'hero';
+    for (let i = 0; i < meteorBuf.length; i++) {
+      const m = meteorBuf[i]!;
+      if (m.tier !== wanted) continue;
+      meteorPose(m, tc, simContext, pose);
+      if (pose.alpha <= 0.004) continue;
+      const at = live ? audioT : null;
+      if (m.tier === 'micro') drawMicroMeteor(ctx, m, f, at);
+      else if (m.tier === 'hero') drawHeroMeteor(ctx, m, f, at, music);
+      else drawRegularMeteor(ctx, m, f, at, music);
+    }
+  }
 }

@@ -3,6 +3,9 @@ import { describe, expect, it } from 'vitest';
 import type { AudioFeatures } from './audio-features';
 import {
   MAX_METEORS,
+  MAX_HERO_METEORS,
+  MAX_MICRO_METEORS,
+  MAX_REGULAR_METEORS,
   METEOR_MAX_LIFE,
   collectMeteors,
   fillerRate,
@@ -80,7 +83,8 @@ function posesAt(c: MeteorContext): Array<Record<string, number>> {
   });
 }
 
-const heroes = (c: MeteorContext) => collectMeteors([], c).filter((m) => m.strength > 0);
+const heroes = (c: MeteorContext) =>
+  collectMeteors([], c).filter((m) => m.tier === 'regular' && m.strength > 0);
 
 describe('collectMeteors · 确定性', () => {
   it('同一时刻两次收集逐字段一致（纯时间函数，无跨帧状态）', () => {
@@ -167,11 +171,86 @@ describe('collectMeteors · 诞生规则', () => {
   });
 });
 
+describe('collectMeteors · 主彗星 / 中景 / 微流星层级', () => {
+  it('少数强拍产生主彗星；主彗星更大、更慢、寿命与尾迹更长', () => {
+    const f = makeFeatures({
+      onsets: [
+        [1, 1],
+        [1.3, 0.7],
+        [1.6, 0.8],
+        [1.9, 1],
+        [2.2, 0.8],
+        [2.5, 0.7],
+      ],
+    });
+    const list = collectMeteors([], makeContext({ t: 2.4, features: f }));
+    const hero = list.find((m) => m.tier === 'hero');
+    const regular = list.find((m) => m.tier === 'regular' && m.strength > 0);
+    expect(hero).toBeDefined();
+    expect(regular).toBeDefined();
+    expect(hero!.size).toBeGreaterThan(regular!.size * 1.8);
+    expect(hero!.speed).toBeLessThan(regular!.speed);
+    expect(hero!.life).toBeGreaterThan(regular!.life);
+    expect(hero!.trailTime).toBeGreaterThan(regular!.trailTime * 2);
+  });
+
+  it('密集强拍下三层各自限量，微流星不被主彗星挤掉', () => {
+    const onsets: Array<[number, number]> = [];
+    for (let t = 0.4; t < 8; t += 0.1) onsets.push([t, 1]);
+    const f = makeFeatures({ onsets });
+    f.bands.fill(230);
+    const scene = { ...DEFAULT_SCENE, elements: [], density: 2.5 } satisfies SceneOptions;
+    const list = collectMeteors([], makeContext({ t: 4.2, features: f, scene }));
+    const count = (tier: string) => list.filter((m) => m.tier === tier).length;
+    expect(count('hero')).toBeLessThanOrEqual(MAX_HERO_METEORS);
+    expect(count('regular')).toBeLessThanOrEqual(MAX_REGULAR_METEORS);
+    expect(count('micro')).toBeLessThanOrEqual(MAX_MICRO_METEORS);
+    expect(count('micro')).toBeGreaterThan(count('hero') + count('regular'));
+    expect(list.length).toBeLessThanOrEqual(MAX_METEORS);
+    expect(new Set(list.map((m) => m.key)).size).toBe(list.length);
+  });
+
+  it('微流星在诞生时刻采样频段：强频段明显多于沉寂频段', () => {
+    const quiet = makeFeatures({ duration: 2 });
+    const loud = makeFeatures({ duration: 2 });
+    loud.bands.fill(255);
+    const counts = (f: AudioFeatures): number => {
+      let total = 0;
+      for (let t = 0.2; t < 1.8; t += 0.1) {
+        total += collectMeteors([], makeContext({ t, features: f })).filter(
+          (m) => m.tier === 'micro',
+        ).length;
+      }
+      return total;
+    };
+    expect(counts(loud)).toBeGreaterThan(counts(quiet) * 1.8);
+  });
+
+  it('诞生后的流星不被当前乐段 level 反向改写', () => {
+    const low = makeFeatures({ onsets: [[1, 0.7]] });
+    const high = makeFeatures({ onsets: [[1, 0.7]] });
+    low.level.fill(0);
+    high.level.fill(255);
+    const quiet = makeContext({ t: 1.1, features: low, level: 0 });
+    const loud = makeContext({ t: 1.1, features: high, level: 1 });
+    const a = collectMeteors([], quiet).filter((m) => m.strength > 0);
+    const b = collectMeteors([], loud).filter((m) => m.strength > 0);
+    expect(a.map((m) => m.key)).toEqual(b.map((m) => m.key));
+  });
+
+  it('无音频时仍有大量短寿命微流星，而非只有几条中景流星', () => {
+    const list = collectMeteors([], makeContext({ t: 5, audioStart: Infinity }));
+    const micro = list.filter((m) => m.tier === 'micro');
+    expect(micro.length).toBeGreaterThan(8);
+    expect(micro.every((m) => m.life < 1.2)).toBe(true);
+  });
+});
+
 describe('meteorPose · 运动', () => {
   const heroAt = (c: Partial<MeteorContext>) => {
     const f = makeFeatures({ onsets: [[1, 1]], ...(c.features ? {} : {}) });
     const ctx = makeContext({ features: f, ...c });
-    const m = collectMeteors([], ctx).find((it) => it.strength > 0);
+    const m = collectMeteors([], ctx).find((it) => it.tier === 'regular' && it.strength > 0);
     if (!m) throw new Error('no hero meteor');
     const pose = {} as MeteorPose;
     meteorPose(m, ctx.t, ctx, pose);

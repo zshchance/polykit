@@ -25,11 +25,12 @@ const sceneWith = (over: Partial<SceneOptions>): SceneOptions => ({
 });
 
 describe('normalizeScene · 场景参数归一化', () => {
-  it('空值 / 非对象 / 数组 → 默认场景（且元素是拷贝，不与默认值共享引用）', () => {
+  it('空值 / 非对象 / 数组 → 默认场景（每次返回独立元素数组）', () => {
     for (const bad of [null, undefined, 'x', 3, []]) {
       const sc = normalizeScene(bad);
       expect(sc).toEqual(normalizeScene(null));
-      expect(sc.elements[0]).not.toBe(normalizeScene(null).elements[0]);
+      expect(sc.elements).not.toBe(normalizeScene(null).elements);
+      expect(sc.elements).toEqual([]);
     }
   });
 
@@ -77,6 +78,22 @@ describe('normalizeScene · 场景参数归一化', () => {
       { kind: 'builtin', id: 'cloud-bank', anchor: 'br' },
       { kind: 'builtin', id: 'sparkle', anchor: 'tl' },
     ]);
+  });
+
+  it('旧版默认两团云迁移为云带留白，自定义云布局不动', () => {
+    expect(
+      normalizeScene({
+        elements: [
+          { kind: 'builtin', id: 'cloud-bank', anchor: 'tl' },
+          { kind: 'builtin', id: 'cloud-tower', anchor: 'r' },
+        ],
+      }).elements,
+    ).toEqual([]);
+    const custom = [
+      { kind: 'builtin' as const, id: 'cloud-bank', anchor: 'tl' as const },
+      { kind: 'builtin' as const, id: 'cloud-tower', anchor: 'br' as const },
+    ];
+    expect(normalizeScene({ elements: custom }).elements).toEqual(custom);
   });
 
   it('元素最多 8 个；background 显式为 null 表示不使用场景背景', () => {

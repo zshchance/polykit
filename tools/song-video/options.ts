@@ -159,10 +159,8 @@ export interface SceneOptions {
 
 export const DEFAULT_SCENE: SceneOptions = {
   background: { kind: 'builtin', id: 'starry-dusk' },
-  elements: [
-    { kind: 'builtin', id: 'cloud-bank', anchor: 'tl' },
-    { kind: 'builtin', id: 'cloud-tower', anchor: 'r' },
-  ],
+  // 新版背景已包含横向云带，不再默认叠两块团状云；旧云素材仍可由用户手动添加
+  elements: [],
   density: 1,
   trail: 1,
   spectrum: 0.7,
@@ -189,12 +187,29 @@ export function normalizeSceneImageRef(v: unknown): SceneImageRef | null {
 
 const SCENE_ANCHOR_IDS: readonly string[] = SCENE_ANCHORS.map((a) => a.id);
 
+/** 场景参数归一化前迁移：只移除随旧版默认附赠的两团云，不碰用户其它布局。 */
+function migrateLegacyScene(v: unknown): unknown {
+  if (!v || typeof v !== 'object' || Array.isArray(v)) return v;
+  const o = v as Record<string, unknown>;
+  if (!Array.isArray(o.elements) || o.elements.length !== 2) return v;
+  const isOldCloud = (el: unknown, id: string, anchor: string): boolean => {
+    if (!el || typeof el !== 'object') return false;
+    const e = el as Record<string, unknown>;
+    return e.kind === 'builtin' && e.id === id && e.anchor === anchor;
+  };
+  return isOldCloud(o.elements[0], 'cloud-bank', 'tl') &&
+    isOldCloud(o.elements[1], 'cloud-tower', 'r')
+    ? { ...o, elements: [] }
+    : v;
+}
+
 /** 逐字段归一化场景参数（坏字段回退默认值，不因一个字段丢掉整套设置） */
 export function normalizeScene(v: unknown): SceneOptions {
   const d = DEFAULT_SCENE;
-  if (!v || typeof v !== 'object' || Array.isArray(v))
+  const migrated = migrateLegacyScene(v);
+  if (!migrated || typeof migrated !== 'object' || Array.isArray(migrated))
     return { ...d, elements: d.elements.map((e) => ({ ...e })) };
-  const o = v as Record<string, unknown>;
+  const o = migrated as Record<string, unknown>;
   const elements: SceneElement[] = [];
   if (Array.isArray(o.elements)) {
     for (const raw of o.elements.slice(0, 8)) {
