@@ -40,6 +40,7 @@ describe('normalizeScene · 场景参数归一化', () => {
       stars: 99,
       flash: -1,
       cometSize: 99,
+      cometBend: 99,
       trail: 2.5,
       spectrum: -1,
       jitter: 0,
@@ -50,6 +51,7 @@ describe('normalizeScene · 场景参数归一化', () => {
     expect(sc.stars).toBe(3);
     expect(sc.flash).toBe(0);
     expect(sc.cometSize).toBe(1.8);
+    expect(sc.cometBend).toBe(1.5);
     expect(sc.trail).toBe(2.5);
     expect(sc.spectrum).toBe(0);
     expect(sc.jitter).toBe(0);
@@ -57,15 +59,17 @@ describe('normalizeScene · 场景参数归一化', () => {
     expect(sc.speed).toBe(0.3);
   });
 
-  it('旧设置补齐星光 / 闪光 / 彗星大小默认值，合法新值原样保留', () => {
+  it('旧设置补齐星光 / 闪光 / 彗星大小 / 彗尾弯曲默认值，合法新值原样保留', () => {
     const legacy = normalizeScene({ density: 2.5 });
     expect(legacy.stars).toBe(1);
     expect(legacy.flash).toBe(0.65);
     expect(legacy.cometSize).toBe(1);
-    const custom = normalizeScene({ stars: 3, flash: 0, cometSize: 1.5 });
+    expect(legacy.cometBend).toBe(0.45);
+    const custom = normalizeScene({ stars: 3, flash: 0, cometSize: 1.5, cometBend: 0 });
     expect(custom.stars).toBe(3);
     expect(custom.flash).toBe(0);
     expect(custom.cometSize).toBe(1.5);
+    expect(custom.cometBend).toBe(0);
   });
 
   it('素材引用：合法的内置 / 本机 id 保留，其余丢弃；位置非法回退左上', () => {
@@ -145,7 +149,7 @@ describe('频谱样式资产 · 本机记忆', () => {
   it('新增后能读回：名称裁到 12 字、场景归一化、唱片显隐一并保存', () => {
     addSceneStyle(
       '  我的星夜流星雨传说最漂亮的一套  ',
-      sceneWith({ density: 5, glow: 0, stars: 3, flash: 0, cometSize: 1.5 }),
+      sceneWith({ density: 5, glow: 0, stars: 3, flash: 0, cometSize: 1.5, cometBend: 0.8 }),
       false,
     );
     const [st] = loadSceneStyles();
@@ -157,6 +161,7 @@ describe('频谱样式资产 · 本机记忆', () => {
     expect(st?.scene.stars).toBe(3);
     expect(st?.scene.flash).toBe(0);
     expect(st?.scene.cometSize).toBe(1.5);
+    expect(st?.scene.cometBend).toBe(0.8);
     expect(typeof st?.createdAt).toBe('number');
   });
 

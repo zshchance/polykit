@@ -16,6 +16,7 @@ const baseState = (over: Partial<HeroFlameState> = {}): HeroFlameState => ({
   high: 0.35,
   band: 0.5,
   spectrum: 0.8,
+  bend: 1,
   ...over,
 });
 
@@ -51,6 +52,20 @@ describe('主彗星动态尾焰 · 纯时间形变', () => {
     for (let i = 0; i < a.length; i++) {
       expect(b[i]!.offset).not.toBe(a[i]!.offset);
       expect(b[i]!.surge).not.toBe(a[i]!.surge);
+    }
+  });
+
+  it('弯曲幅度只缩放横向行波；0 拉直中心线，宽度、亮度与伸缩继续流动', () => {
+    const full = [0.2, 0.45, 0.7, 0.9].map((q) => at(q, baseState({ bend: 1 })));
+    for (let i = 0; i < full.length; i++) {
+      const q = [0.2, 0.45, 0.7, 0.9][i]!;
+      const straight = at(q, baseState({ bend: 0 }));
+      const reduced = at(q, baseState({ bend: 0.45 }));
+      expect(straight.offset).toBe(0);
+      expect(reduced.offset).toBeCloseTo(full[i]!.offset * 0.45, 12);
+      expect(straight.width).toBe(full[i]!.width);
+      expect(straight.brightness).toBe(full[i]!.brightness);
+      expect(straight.surge).toBe(full[i]!.surge);
     }
   });
 

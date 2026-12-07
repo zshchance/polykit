@@ -413,6 +413,38 @@ describe('collectMeteors · 主彗星 / 中景 / 微流星层级', () => {
     }
   });
 
+  it('主彗星名额在出生时确定，画外候补不会从画面中途突然插入', () => {
+    const onsets = Array.from({ length: 18 }, (_, i): [number, number] => [0.4 + i * 0.22, 1]);
+    const f = makeFeatures({ duration: 25, onsets });
+    const seen = new Set<number>();
+    const lateArrivals: Array<{ key: number; age: number; x: number; y: number }> = [];
+    let maxHeroes = 0;
+    for (let t = 0; t < 18; t += 0.05) {
+      const c = makeContext({ t, features: f });
+      const list = collectMeteors([], c).filter((m) => m.tier === 'hero');
+      maxHeroes = Math.max(maxHeroes, list.length);
+      for (const m of list) {
+        const pose = {} as MeteorPose;
+        meteorPose(m, t, c, pose);
+        const insideSky =
+          pose.headX > c.W * 0.03 &&
+          pose.headX < c.W * 0.97 &&
+          pose.headY > c.H * 0.03 &&
+          pose.headY < c.H * 0.78;
+        if (!seen.has(m.key) && pose.age > 0.45 && pose.alpha > 0.08 && insideSky) {
+          lateArrivals.push({ key: m.key, age: pose.age, x: pose.headX, y: pose.headY });
+        }
+        seen.add(m.key);
+      }
+    }
+    expect(maxHeroes).toBe(MAX_HERO_METEORS);
+    expect(lateArrivals).toEqual([]);
+    const direct = posesAt(makeContext({ t: 7.65, features: f }));
+    posesAt(makeContext({ t: 13.2, features: f }));
+    posesAt(makeContext({ t: 2.1, features: f }));
+    expect(posesAt(makeContext({ t: 7.65, features: f }))).toEqual(direct);
+  });
+
   it('超预算时优先保留画内可见的大流星，而不是让它们在半空突然让位', () => {
     const onsets: Array<[number, number]> = [];
     for (let t = 0.4; t < 12; t += 0.1) onsets.push([t, 0.75]);

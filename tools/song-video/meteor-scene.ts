@@ -72,6 +72,7 @@ const flameState: HeroFlameState = {
   high: 0,
   band: 0,
   spectrum: 0,
+  bend: 0.45,
 };
 const flameSample: HeroFlameSample = { offset: 0, width: 1, brightness: 1, surge: 0 };
 const meteorBuf: Meteor[] = [];
@@ -106,6 +107,7 @@ const simContext: MeteorContext = {
     stars: 1,
     flash: 0.65,
     cometSize: 1,
+    cometBend: 0.45,
     trail: 1,
     spectrum: 0.7,
     jitter: 0.6,
@@ -543,6 +545,7 @@ function strokeHeroStrand(
     const fan = lane * m.size * (1.1 + 7.2 * q) * Math.pow(q, 0.9) * opening;
     const wave =
       m.size *
+      flameState.bend *
       (0.28 + 0.42 * music.high) *
       Math.pow(q, 0.95) *
       (0.58 * Math.sin(q * (9 + u1 * 9) - flameState.time * (3.4 + u2 * 2.2) + phase) +
@@ -678,6 +681,7 @@ function drawHeroMeteor(
   flameState.energy = music.energy;
   flameState.high = music.high;
   flameState.spectrum = scene.spectrum;
+  flameState.bend = scene.cometBend;
 
   for (let i = 0; i < TRAIL_POINTS; i++) {
     const q = i / (TRAIL_POINTS - 1);
@@ -837,6 +841,7 @@ function drawHeroMeteor(
       const opening = 0.7 + 0.3 * Math.sin(tc * (2.4 + u1 * 1.8) - q * 8 + u2 * TAU);
       const lash =
         m.size *
+        flameState.bend *
         0.55 *
         Math.max(0, d) *
         (0.5 + music.high) *

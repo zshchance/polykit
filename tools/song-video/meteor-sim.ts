@@ -421,6 +421,10 @@ export function collectMeteors(out: Meteor[], c: MeteorContext): Meteor[] {
   out.length = 0;
   const { t, features: f, scene } = c;
 
+  // 主彗星在出生时就确定是否占有名额，不把画外候补留到日后突然插入画面。
+  // 这里只保存同一时间轴可重算的可见结束时刻，不是跨帧状态；任意 seek 都会得到同一套取舍。
+  const activeHeroEnds: number[] = [];
+
   // ① 节拍：少数强拍诞生主彗星，其余收录起音诞生普通流星，并伴生一簇微流星。
   if (f && Number.isFinite(c.audioStart)) {
     const ta = t - c.audioStart;
@@ -435,11 +439,24 @@ export function collectMeteors(out: Meteor[], c: MeteorContext): Meteor[] {
         const birthLevel = sampleCurve(f, f.level, onsetT);
         const thr = onsetThreshold(scene.density, birthLevel);
         if (s < thr) continue;
-        const isHero =
+        const wantsHero =
           s >= Math.max(0.82, thr) &&
           (i % 7 === 3 || hash01(i, 27.6) < 0.16 + 0.03 * scene.density);
         const birth = onsetT + c.audioStart;
-        out.push(spawnMeteor(i * 8, birth, s, c, isHero ? 'hero' : 'regular'));
+        let meteor = spawnMeteor(i * 8, birth, s, c, wantsHero ? 'hero' : 'regular');
+        if (meteor.tier === 'hero') {
+          for (let n = activeHeroEnds.length - 1; n >= 0; n--) {
+            if (activeHeroEnds[n]! <= birth) activeHeroEnds.splice(n, 1);
+          }
+          if (activeHeroEnds.length >= MAX_HERO_METEORS) {
+            // 名额在出生时已满：这一拍改生普通流星，不保留一颗未来才半路出现的主彗星。
+            meteor = spawnMeteor(i * 8, birth, s, c, 'regular');
+          } else {
+            // 触地时 horizonFade 已为 0；名额释放不必等待最低速度寿命上界的额外余量。
+            activeHeroEnds.push(Math.min(birth + meteor.life, meteor.impactTime));
+          }
+        }
+        out.push(meteor);
         // 高密度强拍错相伴生至多 6 颗中景流星，配合更高的同屏预算形成真正的雨幕。
         const companions = Math.min(
           6,
@@ -453,7 +470,9 @@ export function collectMeteors(out: Meteor[], c: MeteorContext): Meteor[] {
         }
         const burst = Math.min(
           9,
-          Math.floor((isHero ? 3 : 0) + s * s * scene.density * 3.4 * hash01(i, 21.9)),
+          Math.floor(
+            (meteor.tier === 'hero' ? 3 : 0) + s * s * scene.density * 3.4 * hash01(i, 21.9),
+          ),
         );
         for (let j = 1; j <= burst; j++) {
           // 独立负号段：不能复用 i*8+j，否则会与后续起音的主流星 key 相撞。

@@ -374,6 +374,7 @@ const meteorFrame: MeteorSceneFrame = {
     stars: 1,
     flash: 0.65,
     cometSize: 1,
+    cometBend: 0.45,
     trail: 1,
     spectrum: 0.7,
     jitter: 0.6,

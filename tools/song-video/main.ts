@@ -1357,6 +1357,7 @@ function render(): void {
     | 'stars'
     | 'flash'
     | 'cometSize'
+    | 'cometBend'
     | 'trail'
     | 'spectrum'
     | 'jitter'
@@ -1417,6 +1418,7 @@ function render(): void {
       s.stars,
       s.flash,
       s.cometSize,
+      s.cometBend,
       s.trail,
       s.spectrum,
       s.jitter,
@@ -1617,6 +1619,7 @@ function render(): void {
       h('div', { class: 'grid grid-cols-1 gap-x-4 gap-y-2 sm:grid-cols-2' }, [
         makeSceneSlider('流星密度（含中景伴生雨幕）', 'density', 0.2, 4, (v) => `${v.toFixed(2)}×`),
         makeSceneSlider('彗星大小', 'cometSize', 0.5, 1.8, (v) => `${v.toFixed(2)}×`),
+        makeSceneSlider('彗尾弯曲幅度', 'cometBend', 0, 1.5, (v) => `${Math.round(v * 100)}%`),
         makeSceneSlider('背景星光密度', 'stars', 0, 3, (v) => `${v.toFixed(2)}×`),
         makeSceneSlider(
           '落地闪光（局部节奏照亮）',

@@ -19,6 +19,8 @@ export interface HeroFlameState {
   band: number;
   /** 用户的「频谱影响」强度 */
   spectrum: number;
+  /** 彗尾横向行波幅度；与高频抖动分开控制 */
+  bend: number;
 }
 
 export interface HeroFlameSample {
@@ -66,6 +68,7 @@ export function sampleHeroFlame(
   const edge = Math.sin(Math.PI * clamp(q, 0, 1));
 
   out.offset =
+    s.bend *
     envelope *
     (0.56 * billow + 0.29 * tongue + 0.15 * lick) *
     (0.62 + 0.38 * s.high + 0.18 * s.energy);
@@ -85,9 +88,11 @@ export function sampleHeroFlame(
     1.24,
   );
   out.surge = edge * (0.009 + 0.015 * s.energy) * (0.68 * billow + 0.32 * tongue);
-  if (q <= 0) {
-    // 明确返回 +0，避免波相位为负时彗核出现 -0 的无效差异。
+  if (q <= 0 || s.bend === 0) {
+    // 明确返回 +0，避免波相位为负时彗核或零弯曲配置出现 -0 的无效差异。
     out.offset = 0;
+  }
+  if (q <= 0) {
     out.surge = 0;
   }
   return out;

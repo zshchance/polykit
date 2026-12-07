@@ -151,6 +151,8 @@ export interface SceneOptions {
   flash: number;
   /** 彩色主彗星大小 0.5-1.8：缩放彗核、光丝、尾焰与伴随烟花，不改变轨迹和尾长 */
   cometSize: number;
+  /** 彗尾弯曲幅度 0-1.5：0 关闭大周期横向行波；高频抖动由 jitter 独立控制 */
+  cometBend: number;
   /** 尾迹长度 0.3-2.5 */
   trail: number;
   /** 频谱联动 0-1：拖尾粗细随各频段起伏的幅度 */
@@ -171,6 +173,8 @@ export const DEFAULT_SCENE: SceneOptions = {
   stars: 1,
   flash: 0.65,
   cometSize: 1,
+  // 新版默认只保留 45% 的横向行波，保留流动感但不再大幅蛇形摇摆
+  cometBend: 0.45,
   trail: 1,
   spectrum: 0.7,
   jitter: 0.6,
@@ -242,6 +246,7 @@ export function normalizeScene(v: unknown): SceneOptions {
     stars: clampNum(o.stars, 0, 3, d.stars),
     flash: clampNum(o.flash, 0, 1, d.flash),
     cometSize: clampNum(o.cometSize, 0.5, 1.8, d.cometSize),
+    cometBend: clampNum(o.cometBend, 0, 1.5, d.cometBend),
     trail: clampNum(o.trail, 0.3, 2.5, d.trail),
     spectrum: clampNum(o.spectrum, 0, 1, d.spectrum),
     jitter: clampNum(o.jitter, 0, 1, d.jitter),
