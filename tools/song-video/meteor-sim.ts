@@ -25,16 +25,21 @@ import {
 } from './audio-features';
 import type { SceneOptions } from './options';
 
-/** 流星最长寿命（秒）：主彗星慢速横越，决定需要回看的起音窗口 */
-export const METEOR_MAX_LIFE = 6.2;
-/** 三层独立预算：少数主彗星、节拍流星、大量廉价微流星 */
+/** 回看兜底：正常画幅的航程通常低于这个值，但不以此截断仍在屏幕内的长航程流星。 */
+export const METEOR_MAX_LIFE = 20;
+/** 仅跳过一个起音的全部候选均已超过回看兜底的区间，不限制单颗实际寿命。 */
+const ONSET_LOOKBACK = 120;
+/** 三层独立预算：少数主彗星、成倍增加的中景雨幕、大量廉价微流星 */
 export const MAX_HERO_METEORS = 2;
-export const MAX_REGULAR_METEORS = 12;
-export const MAX_MICRO_METEORS = 56;
+export const MAX_REGULAR_METEORS = 96;
+export const MAX_MICRO_METEORS = 144;
 export const MAX_METEORS = MAX_HERO_METEORS + MAX_REGULAR_METEORS + MAX_MICRO_METEORS;
 /** 微流星的时间槽与最长寿命：频段越活跃，对应时间槽越容易诞生 */
 const MICRO_SLOT_HZ = 8;
-const MICRO_MAX_LIFE = 1.2;
+const MICRO_MAX_LIFE = 1.55;
+/** 低空消隐从 68% 高度开始；实际落点由 meteorHorizonY 给出（横版 86%、竖版 90%） */
+export const METEOR_FADE_START_Y = 0.68;
+export const METEOR_FADE_Y = 0.8;
 /** 出生助推的时间常数（秒） */
 const BOOST_TAU = 0.28;
 
@@ -50,7 +55,7 @@ export function hash01(i: number, salt: number): number {
 export type MeteorTier = 'hero' | 'regular' | 'micro';
 
 export interface Meteor {
-  /** 身份（起音流星 = 起音下标 × 8 + 序号；过场流星 = 序号；频段微流星有独立大偏移） */
+  /** 身份（起音 × 8 + 微流星序号；伴生中景用独立负号段；过场与频段微流星另有号段） */
   key: number;
   /** 视觉与运动层级：主彗星 / 节拍流星 / 频段微流星 */
   tier: MeteorTier;
@@ -73,12 +78,18 @@ export interface Meteor {
   boost: number;
   /** 头部粗细（px） */
   size: number;
+  /** 普通流星中的少量大个体：体量接近主彗星，但仍使用简洁短尾 */
+  prominent: boolean;
   /** 整体亮度 0-1 */
   dim: number;
   /** 配色 / 形态种子 0-1 */
   seed: number;
   /** 走到这个距离即出界淡出 */
   range: number;
+  /** 是否以完整穿越为寿命目标；其余中景流星保留中途燃尽 */
+  longFlight: boolean;
+  /** 预计到达地平线的视频时刻；不会落地的流星为 Infinity */
+  impactTime: number;
   /** 起音强度（过场流星为 0） */
   strength: number;
 }
@@ -121,9 +132,15 @@ export function onsetThreshold(density: number, level = 0.5): number {
   return Math.min(0.92, Math.max(0.08, 0.98 - 0.32 * density - 0.28 * clamp01(level)));
 }
 
+/** 普通流星的地平线；比地平线辉光稍低，让长航程真正进入下方三分之一再熄灭 */
+export function meteorHorizonY(c: Pick<MeteorContext, 'W' | 'H'>): number {
+  return c.H * (c.H > c.W ? 0.9 : 0.86);
+}
+
 /** 无音频时偶尔出现的中景流星速率（颗/秒）；天空主体由频段微流星填充 */
 export function fillerRate(density: number): number {
-  return 0.07 + 0.05 * density;
+  // 同一密度的基础雨幕约为旧版两倍，高密度继续叠加，而不只是增加极细光痕。
+  return 0.16 + 0.13 * density + 0.2 * Math.max(0, density - 1);
 }
 
 // ─────────────────────────── 能量 ───────────────────────────
@@ -170,6 +187,20 @@ function speedFactor(c: MeteorContext, e: number): number {
   return 0.55 + 1.05 * (mix * e + (1 - mix) * 0.5);
 }
 
+/** 不依赖 Meteor 本体的位移函数，供生成阶段求实际落地时刻与位姿阶段共用。 */
+function distanceAtAge(
+  c: MeteorContext,
+  birth: number,
+  age: number,
+  speed: number,
+  boost: number,
+): number {
+  if (age <= 0) return 0;
+  const τ = birth + age;
+  const e = energyMean(c, birth, τ);
+  return speed * speedFactor(c, e) * age + boost * BOOST_TAU * (1 - Math.exp(-age / BOOST_TAU));
+}
+
 // ─────────────────────────── 诞生 ───────────────────────────
 
 /** 从起点沿方向离开「画面外扩 pad」矩形所需走的距离 */
@@ -187,7 +218,8 @@ function exitDistance(
     if (d < -1e-6) return (lo - p) / d;
     return -Infinity;
   };
-  return Math.max(0, exitAxis(x0, dx, -pad, W + pad), exitAxis(y0, dy, -pad, H + pad));
+  // 任一边界先被穿过就已经出界，应取较小的正向距离，而不是另一边的较远交点。
+  return Math.max(0, Math.min(exitAxis(x0, dx, -pad, W + pad), exitAxis(y0, dy, -pad, H + pad)));
 }
 
 /** 按 key 的确定性哈希生成一颗流星的全部常量 */
@@ -205,19 +237,19 @@ function spawnMeteor(
   const hero = tier === 'hero';
   const micro = tier === 'micro';
   const u1 = hash01(key, 1.3);
-  const u2 = hash01(key, 2.7);
   const u3 = hash01(key, 4.1);
   const u4 = hash01(key, 5.9);
   const u5 = hash01(key, 7.7);
   const u6 = hash01(key, 9.4);
   const u7 = hash01(key, 11.2);
   const u8 = hash01(key, 13.8);
+  const u9 = hash01(key, 131.4);
+  // 约三分之一的普通流星成为大型个体。身份只由 key 决定，调密度或任意 seek 不会换脸。
+  const prominent = !hero && !micro && hash01(key, 149.6) < 0.34;
 
-  // 主彗星和小流星共用一个大趋势，但各自只轻微偏转；普通流星保留少量斜向散兵。
-  // 竖版更陡，让轨迹斜穿画面而不是挤在顶端。
-  let ang = (portrait ? 124 : hero ? 154 : 158) + (u1 - 0.5) * (micro ? 10 : hero ? 12 : 18);
-  if (!micro && !hero && u2 < 0.1) ang = u3 < 0.5 ? 118 + u4 * 34 : 196 + u4 * 22;
-  const rad = ang * DEG;
+  // 同一画幅共用严格一致的方向，不使用逐颗角度扰动：平行轨迹不会在空中交叉。
+  // 横版保留舒展的斜向长航程，竖版更陡，避免狭窄画面里过早碰到左边界。
+  const rad = (portrait ? 118 : 148) * DEG;
   const dx = Math.cos(rad);
   const dy = Math.sin(rad);
 
@@ -225,47 +257,72 @@ function spawnMeteor(
   let x0: number;
   let y0: number;
   if (micro) {
-    // 微流星是散落在天空里的短光痕，不必都从画外飞入；频段只决定诞生，不决定硬直位置。
+    // 微流星散落在天空里，但仍与主彗星、中景流星共用同一方向。
     x0 = W * (0.06 + u6 * 1.08);
     y0 = H * (0.025 + u5 * (portrait ? 0.68 : 0.61));
-  } else if (hero && u5 < 0.72) {
-    // 主彗星多从右侧进入，保留足够长的横越空间，让发散尾焰完整可读。
-    x0 = W + pad;
-    y0 = H * (0.035 + u6 * (portrait ? 0.44 : 0.36));
-  } else if (!portrait && u5 < 0.42) {
-    x0 = W + pad;
-    y0 = H * u6 * 0.5;
-  } else if (portrait && u5 < 0.3) {
-    x0 = W + pad;
-    y0 = H * (0.08 + u6 * 0.42);
-  } else if (portrait) {
-    x0 = W * (u6 * 1.3 - 0.15);
-    y0 = -pad;
   } else {
-    x0 = W * (0.28 + u6 * 0.95);
-    y0 = -pad;
+    // 先确定低空消隐点，再沿共同的反方向与顶部 / 右侧画外边界求交。
+    // 因此无需逐颗改角度修正落点；不同起点也始终保持平行。
+    const horizonY = meteorHorizonY(c);
+    const impactX = W * (hero ? 0.1 + u6 * 0.5 : 0.06 + u6 * 0.86);
+    const fromTop = (horizonY + pad) / dy;
+    const fromRight = (W + pad - impactX) / -dx;
+    // 至少保留一段完整飞行距离；若右侧入画太靠近低空，就继续向右上画外反推。
+    const entryRange = Math.max(Math.min(fromTop, fromRight), S * (hero ? 1.8 : 1.15));
+    x0 = impactX - dx * entryRange;
+    y0 = horizonY - dy * entryRange;
   }
 
-  const life = micro
-    ? 0.45 + u7 * 0.65
+  let life = micro
+    ? 0.65 + u7 * 0.85
     : hero
       ? 4.2 + u7 * 1.5
       : (2.1 + u7 * 1.3) * (0.85 + 0.25 * scene.trail);
   const trailTime = micro
-    ? (0.018 + 0.045 * u4) * scene.trail
+    ? (0.022 + 0.052 * u4) * scene.trail
     : hero
       ? (1.1 + 0.75 * u4) * scene.trail
-      : (0.22 + 0.35 * u4 * u4) * scene.trail;
+      : (prominent ? 0.46 + 0.5 * u4 * u4 : 0.22 + 0.35 * u4 * u4) * scene.trail;
   const speed = micro
     ? diag * (0.35 + u3 * 0.3)
     : hero
       ? diag * (0.12 + u3 * 0.08)
       : diag * (0.24 + u3 * 0.14) * 0.9;
+  // 大型普通流星以「同种子的主彗星」为参照，默认为其 76%–90%，显眼但仍不反客为主。
+  // cometSize 只缩放彩色主彗星，普通流星的大小与数量保持稳定。
+  const heroBaseSize = S * (0.012 + u8 * 0.007) * (0.9 + 0.2 * strength);
   const size = micro
-    ? S * (0.0009 + u8 * 0.0014)
+    ? S * (0.001 + u8 * 0.0015)
     : hero
-      ? S * (0.012 + u8 * 0.007) * (0.9 + 0.2 * strength)
-      : S * (0.0035 + u8 * 0.003) * (0.85 + 0.3 * strength);
+      ? heroBaseSize * scene.cometSize
+      : prominent
+        ? heroBaseSize * (0.76 + 0.14 * hash01(key, 157.9))
+        : S * (0.0035 + u8 * 0.003) * (0.85 + 0.3 * strength);
+  const boost = !micro && strength > 0 ? diag * (hero ? 0.24 : 0.45) * strength : 0;
+  const range = exitDistance(x0, y0, dx, dy, W, H, pad);
+  // 绝大多数中景流星飞到地平线；仅保留少量中途燃尽的短流星，避免整齐地同时落地。
+  const longFlight = !micro && (hero || u9 < Math.min(0.995, 0.94 + scene.density * 0.015));
+  let impactTime = Infinity;
+  if (longFlight) {
+    const groundRange = dy > 1e-6 ? (meteorHorizonY(c) - y0) / dy : Infinity;
+    const journeyRange = Math.min(range, Math.max(0, groundRange));
+    // 不能按出生瞬间能量估算寿命：强拍后音乐变弱会让流星减速，旧算法会让它半路消失。
+    // 最低速度对应 energy=0；正向助推只会缩短航程，因此这个上界覆盖之后的任意音频变化。
+    const maxJourneyTime = journeyRange / (speed * speedFactor(c, 0));
+    const impacts = groundRange > 0 && groundRange <= range;
+    if (impacts) {
+      // 能量积分使位移随时间严格递增；二分求实际落地时刻，让局部闪光与头部位置对齐。
+      let lo = 0;
+      let hi = maxJourneyTime;
+      for (let n = 0; n < 22; n++) {
+        const mid = (lo + hi) / 2;
+        if (distanceAtAge(c, birth, mid, speed, boost) < journeyRange) lo = mid;
+        else hi = mid;
+      }
+      impactTime = birth + (lo + hi) / 2;
+    }
+    life = Math.max(life, maxJourneyTime + (impacts ? 1.15 : 0.3));
+  }
   return {
     key,
     tier,
@@ -278,13 +335,82 @@ function spawnMeteor(
     dx,
     dy,
     speed,
-    boost: !micro && strength > 0 ? diag * (hero ? 0.24 : 0.45) * strength : 0,
+    boost,
     size,
-    dim: micro ? 0.35 + 0.45 * u1 : hero ? 0.88 + 0.12 * strength : 0.55 + 0.3 * strength,
+    prominent,
+    dim: micro
+      ? 0.35 + 0.45 * u1
+      : hero
+        ? 0.88 + 0.12 * strength
+        : prominent
+          ? 0.64 + 0.28 * strength
+          : 0.55 + 0.3 * strength,
     seed: hash01(key, 17.3),
-    range: exitDistance(x0, y0, dx, dy, W, H, pad),
+    range,
+    longFlight,
+    impactTime,
     strength,
   };
+}
+
+/** 生成旧起音前仅检查它是否还有存活候选；通常已在回看窗口外被整体跳过。 */
+function isAlive(m: Meteor, t: number): boolean {
+  return t >= m.birth && t <= m.birth + m.life;
+}
+
+function hasActiveOnsetMeteor(c: MeteorContext, i: number): boolean {
+  const f = c.features;
+  if (!f) return false;
+  const s = f.onsetStrength[i]!;
+  const birth = f.onsetTimes[i]! + c.audioStart;
+  const isHero =
+    s >=
+      Math.max(0.82, onsetThreshold(c.scene.density, sampleCurve(f, f.level, f.onsetTimes[i]!))) &&
+    (i % 7 === 3 || hash01(i, 27.6) < 0.16 + 0.03 * c.scene.density);
+  const meteor = spawnMeteor(i * 8, birth, s, c, isHero ? 'hero' : 'regular');
+  return isAlive(meteor, c.t);
+}
+
+/** 三层限额时使用的位姿缓存；只比较同一帧，不保存任何跨帧模拟状态。 */
+const priorityPoseA: MeteorPose = {
+  headX: 0,
+  headY: 0,
+  tailX: 0,
+  tailY: 0,
+  alpha: 0,
+  velocity: 0,
+  dist: 0,
+  age: 0,
+};
+const priorityPoseB: MeteorPose = { ...priorityPoseA };
+
+function tierRank(m: Meteor): number {
+  return m.tier === 'hero' ? 0 : m.tier === 'regular' ? 1 : 2;
+}
+
+/**
+ * 超预算时先舍弃画外、尚未淡入或已经消隐的候选，再保留显眼的大流星。
+ * 这样密度提高不会把仍在屏幕中央飞行的旧流星无征兆地替换成刚出生的小流星。
+ */
+function retentionPriority(a: Meteor, b: Meteor, c: MeteorContext): number {
+  // 先按层分组，确保普通 / 微流星的相对优先级不会间接挤掉仍在画内的主彗星。
+  const tierDifference = tierRank(a) - tierRank(b);
+  if (tierDifference !== 0) return tierDifference;
+  meteorPose(a, c.t, c, priorityPoseA);
+  meteorPose(b, c.t, c, priorityPoseB);
+  const visibleA = priorityPoseA.alpha > 0.004 ? 1 : 0;
+  const visibleB = priorityPoseB.alpha > 0.004 ? 1 : 0;
+  if (a.tier === 'hero') {
+    // 同屏最多两颗：优先保住已经进入可见阶段的旧主彗星，不用刚出生的大彗星顶替它。
+    return visibleB - visibleA || a.birth - b.birth || a.key - b.key;
+  }
+  return (
+    visibleB - visibleA ||
+    Number(b.prominent) - Number(a.prominent) ||
+    b.birth - a.birth ||
+    b.strength - a.strength ||
+    a.key - b.key
+  );
 }
 
 /**
@@ -299,10 +425,12 @@ export function collectMeteors(out: Meteor[], c: MeteorContext): Meteor[] {
   if (f && Number.isFinite(c.audioStart)) {
     const ta = t - c.audioStart;
     if (ta >= 0 && ta <= f.duration + 0.05) {
-      const [a, b] = onsetRange(f, ta - METEOR_MAX_LIFE, ta);
+      const [a, b] = onsetRange(f, ta - ONSET_LOOKBACK, ta);
       for (let i = a; i < b; i++) {
         const s = f.onsetStrength[i]!;
         const onsetT = f.onsetTimes[i]!;
+        // 窗口必须随单颗实际寿命推进，避免刚越过回看边界的流星突然再次出现。
+        if (ta - onsetT > METEOR_MAX_LIFE && !hasActiveOnsetMeteor(c, i)) continue;
         // 必须用诞生时的乐段能量：不能用当前 level 让旧流星 retroactively 出现 / 消失。
         const birthLevel = sampleCurve(f, f.level, onsetT);
         const thr = onsetThreshold(scene.density, birthLevel);
@@ -312,9 +440,24 @@ export function collectMeteors(out: Meteor[], c: MeteorContext): Meteor[] {
           (i % 7 === 3 || hash01(i, 27.6) < 0.16 + 0.03 * scene.density);
         const birth = onsetT + c.audioStart;
         out.push(spawnMeteor(i * 8, birth, s, c, isHero ? 'hero' : 'regular'));
-        const burst = Math.floor((isHero ? 2 : 0) + s * s * scene.density * 1.8 * hash01(i, 21.9));
+        // 高密度强拍错相伴生至多 6 颗中景流星，配合更高的同屏预算形成真正的雨幕。
+        const companions = Math.min(
+          6,
+          Math.floor(Math.max(0, scene.density - 0.35) * s * (1.3 + 0.75 * hash01(i, 33.9))),
+        );
+        for (let j = 1; j <= companions; j++) {
+          const key = -1_000_000 - i * 8 - j;
+          const delay = j * (0.035 + 0.055 * hash01(i, 37.3));
+          const companionStrength = s * (0.68 + 0.22 * hash01(key, 39.7));
+          out.push(spawnMeteor(key, birth + delay, companionStrength, c, 'regular'));
+        }
+        const burst = Math.min(
+          9,
+          Math.floor((isHero ? 3 : 0) + s * s * scene.density * 3.4 * hash01(i, 21.9)),
+        );
         for (let j = 1; j <= burst; j++) {
-          const key = i * 8 + j;
+          // 独立负号段：不能复用 i*8+j，否则会与后续起音的主流星 key 相撞。
+          const key = -10_000_000 - i * 16 - j;
           out.push(
             spawnMeteor(
               key,
@@ -330,14 +473,14 @@ export function collectMeteors(out: Meteor[], c: MeteorContext): Meteor[] {
     }
   }
 
-  // ② 极少量中景过场流星：没有音频时也有慢节奏主体，但不挤占微流星配额。
+  // ② 中景过场流星：基础雨幕与高密度增量同时翻倍，长航程不会被固定回看窗口截断。
   const rate = fillerRate(scene.density);
   const kMax = Math.floor(t * rate);
   const kMin = Math.max(0, Math.ceil((t - METEOR_MAX_LIFE) * rate) - 1);
   for (let k = kMin; k <= kMax; k++) {
     const birth = (k + hash01(k, 3.7)) / rate;
-    if (birth > t) continue;
-    out.push(spawnMeteor(-1 - k, birth, 0, c, 'regular'));
+    const m = spawnMeteor(-1 - k, birth, 0, c, 'regular');
+    if (isAlive(m, t)) out.push(m);
   }
 
   // ③ 频段 × 固定时间槽的微流星：在诞生时刻采样对应频段，越活跃越容易发射。
@@ -355,7 +498,7 @@ export function collectMeteors(out: Meteor[], c: MeteorContext): Meteor[] {
       const energy = live
         ? sampleFeatureBand(f, audioT, band)
         : idleEnergy(birth) * (0.65 + 0.35 * hash01(band, 67.7));
-      const probability = (0.045 + 0.06 * scene.density) * (0.3 + 1.4 * energy);
+      const probability = (0.12 + 0.12 * scene.density) * (0.3 + 1.4 * energy);
       if (hash01(key, 71.9) >= probability) continue;
       out.push(spawnMeteor(key, birth, 0, c, 'micro', band));
     }
@@ -373,13 +516,13 @@ export function collectMeteors(out: Meteor[], c: MeteorContext): Meteor[] {
   }
   out.length = write;
 
-  // 各层独立限额，不能让强拍把全部微流星挤没。超限时优先保留新生的，顺序仍确定。
+  // 各层独立限额；超限时优先保留画内可见、尺寸大的个体，其余再按新生与强度排序。
   if (
     counts.hero > MAX_HERO_METEORS ||
     counts.regular > MAX_REGULAR_METEORS ||
     counts.micro > MAX_MICRO_METEORS
   ) {
-    out.sort((a, b) => b.birth - a.birth || b.strength - a.strength || a.key - b.key);
+    out.sort((a, b) => retentionPriority(a, b, c));
     counts.hero = 0;
     counts.regular = 0;
     counts.micro = 0;
@@ -405,10 +548,7 @@ export function collectMeteors(out: Meteor[], c: MeteorContext): Meteor[] {
 
 /** 流星在时刻 τ 已走过的距离（px）：能量积分 + 出生助推 */
 function traveled(m: Meteor, τ: number, c: MeteorContext): number {
-  const d = τ - m.birth;
-  if (d <= 0) return 0;
-  const e = energyMean(c, m.birth, τ);
-  return m.speed * speedFactor(c, e) * d + m.boost * BOOST_TAU * (1 - Math.exp(-d / BOOST_TAU));
+  return distanceAtAge(c, m.birth, τ - m.birth, m.speed, m.boost);
 }
 
 /** 时刻 t 的位姿：头 / 尾位置、可见度、瞬时速度 */
@@ -419,15 +559,19 @@ export function meteorPose(m: Meteor, t: number, c: MeteorContext, out: MeteorPo
   const headDist = dist;
   // 尾点 = trailTime 之前的位置（不早于诞生）：刚诞生时拖尾从无到有「长」出来
   const tailDist = alive ? traveled(m, Math.max(m.birth, t - m.trailTime), c) : 0;
-  const fadeIn = clamp01(age / 0.12);
-  const fadeOut = clamp01((m.life - age) / 0.45);
-  const exitFade = clamp01((m.range - headDist) / (m.range * 0.25 + 1));
+  const fadeIn = clamp01(age / 0.1);
+  const fadeOut = clamp01((m.life - age) / 0.18);
+  const exitFade = clamp01((m.range - headDist) / (c.S * (m.longFlight ? 0.06 : 0.16) + 1));
   out.headX = m.x0 + m.dx * headDist;
   out.headY = m.y0 + m.dy * headDist;
   out.tailX = m.x0 + m.dx * tailDist;
   out.tailY = m.y0 + m.dy * tailDist;
-  // 落到地平线附近就化掉：流星不该压在地面 / 进度条上
-  const horizonFade = clamp01((c.H * (c.H > c.W ? 0.9 : 0.84) - out.headY) / (c.H * 0.1));
+  const horizon = meteorHorizonY(c);
+  // 主彗星与普通流星进入画面下方三分之一后，才在低空光带内快速、连续地熄灭。
+  // 中途燃尽的少数流星仍由 fadeOut 处理，不会被这条地平线规则强行续命。
+  const horizonFade = m.longFlight
+    ? clamp01((horizon - out.headY) / (c.H * (METEOR_FADE_Y - METEOR_FADE_START_Y)))
+    : 1;
   out.alpha = alive ? Math.min(fadeIn, fadeOut, exitFade, horizonFade) * m.dim : 0;
   out.dist = headDist;
   out.age = age;

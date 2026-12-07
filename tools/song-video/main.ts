@@ -1352,7 +1352,16 @@ function render(): void {
   }
 
   // —— 参数滑杆 ——
-  type SceneNumberKey = 'density' | 'trail' | 'spectrum' | 'jitter' | 'glow' | 'speed';
+  type SceneNumberKey =
+    | 'density'
+    | 'stars'
+    | 'flash'
+    | 'cometSize'
+    | 'trail'
+    | 'spectrum'
+    | 'jitter'
+    | 'glow'
+    | 'speed';
   const sceneSliderSync: Array<() => void> = [];
 
   /** 参数变化只影响绘制：落库 + 重画即可，不必重建 chips */
@@ -1405,6 +1414,9 @@ function render(): void {
       s.background,
       s.elements.map((e) => [e.kind, e.id, e.anchor]),
       s.density,
+      s.stars,
+      s.flash,
+      s.cometSize,
       s.trail,
       s.spectrum,
       s.jitter,
@@ -1603,7 +1615,16 @@ function render(): void {
         }),
       ]),
       h('div', { class: 'grid grid-cols-1 gap-x-4 gap-y-2 sm:grid-cols-2' }, [
-        makeSceneSlider('流星密度（踩鼓点出现）', 'density', 0.2, 2.5, (v) => `${v.toFixed(2)}×`),
+        makeSceneSlider('流星密度（含中景伴生雨幕）', 'density', 0.2, 4, (v) => `${v.toFixed(2)}×`),
+        makeSceneSlider('彗星大小', 'cometSize', 0.5, 1.8, (v) => `${v.toFixed(2)}×`),
+        makeSceneSlider('背景星光密度', 'stars', 0, 3, (v) => `${v.toFixed(2)}×`),
+        makeSceneSlider(
+          '落地闪光（局部节奏照亮）',
+          'flash',
+          0,
+          1,
+          (v) => `${Math.round(v * 100)}%`,
+        ),
         makeSceneSlider('尾迹长度', 'trail', 0.3, 2.5, (v) => `${v.toFixed(2)}×`),
         makeSceneSlider(
           '频谱联动（拖尾随频段起伏）',

@@ -143,8 +143,14 @@ export interface SceneOptions {
   background: SceneImageRef | null;
   /** 元素贴图（云 / 星芒 / 光雾等） */
   elements: SceneElement[];
-  /** 流星密度 0.2-2.5：越大越多流星踩鼓点出现 */
+  /** 流星密度 0.2-4：越大越多中景流星与伴生流星雨踩鼓点出现 */
   density: number;
+  /** 背景星光密度 0-3：1 为原始数量，0 关闭程序星星 */
+  stars: number;
+  /** 流星落地闪光 0-1：局部照亮地平线，0 关闭 */
+  flash: number;
+  /** 彩色主彗星大小 0.5-1.8：缩放彗核、光丝、尾焰与伴随烟花，不改变轨迹和尾长 */
+  cometSize: number;
   /** 尾迹长度 0.3-2.5 */
   trail: number;
   /** 频谱联动 0-1：拖尾粗细随各频段起伏的幅度 */
@@ -162,6 +168,9 @@ export const DEFAULT_SCENE: SceneOptions = {
   // 新版背景已包含横向云带，不再默认叠两块团状云；旧云素材仍可由用户手动添加
   elements: [],
   density: 1,
+  stars: 1,
+  flash: 0.65,
+  cometSize: 1,
   trail: 1,
   spectrum: 0.7,
   jitter: 0.6,
@@ -229,7 +238,10 @@ export function normalizeScene(v: unknown): SceneOptions {
   return {
     background,
     elements,
-    density: clampNum(o.density, 0.2, 2.5, d.density),
+    density: clampNum(o.density, 0.2, 4, d.density),
+    stars: clampNum(o.stars, 0, 3, d.stars),
+    flash: clampNum(o.flash, 0, 1, d.flash),
+    cometSize: clampNum(o.cometSize, 0.5, 1.8, d.cometSize),
     trail: clampNum(o.trail, 0.3, 2.5, d.trail),
     spectrum: clampNum(o.spectrum, 0, 1, d.spectrum),
     jitter: clampNum(o.jitter, 0, 1, d.jitter),

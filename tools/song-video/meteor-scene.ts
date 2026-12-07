@@ -18,6 +18,7 @@
  */
 
 import { idleEnergy, sampleCurve, sampleFeatureBand, type AudioFeatures } from './audio-features';
+import { IMPACT_FLASH_LIFE, sampleImpactFlash, sceneStarCount } from './meteor-atmosphere';
 import {
   sampleHeroFirework,
   sampleHeroFlame,
@@ -28,6 +29,7 @@ import {
 import {
   collectMeteors,
   hash01,
+  meteorHorizonY,
   meteorPose,
   type Meteor,
   type MeteorContext,
@@ -83,6 +85,16 @@ const pose: MeteorPose = {
   dist: 0,
   age: 0,
 };
+const impactPose: MeteorPose = {
+  headX: 0,
+  headY: 0,
+  tailX: 0,
+  tailY: 0,
+  alpha: 0,
+  velocity: 0,
+  dist: 0,
+  age: 0,
+};
 const simContext: MeteorContext = {
   t: 0,
   audioStart: Infinity,
@@ -91,6 +103,9 @@ const simContext: MeteorContext = {
     background: null,
     elements: [],
     density: 1,
+    stars: 1,
+    flash: 0.65,
+    cometSize: 1,
     trail: 1,
     spectrum: 0.7,
     jitter: 0.6,
@@ -324,7 +339,8 @@ function drawElement(
 /** 程序星空：位置 / 大小 / 相位由下标哈希决定；闪烁随时间，亮度随高频 */
 function drawStars(ctx: CanvasRenderingContext2D, f: MeteorSceneFrame, treble: number): void {
   const { W, H, S, tc } = f;
-  const n = H > W ? 90 : 120;
+  const n = sceneStarCount(H > W ? 90 : 120, f.scene.stars);
+  if (n === 0) return;
   const base = ctx.globalAlpha;
   ctx.save();
   ctx.globalCompositeOperation = 'lighter';
@@ -932,10 +948,11 @@ function drawRegularMeteor(
     // 中景是细锥形，不画鼓起的胶囊头；光焰与分叉只属于主彗星。
     const taper = Math.pow(1 - q, 0.7);
     const band = trailBand(f, audioT, q, q * (bandCount - 1));
-    halfW[i] = m.size * (0.1 + 0.18 * specMix * band) * taper;
+    const prominenceWidth = m.prominent ? 1.45 : 1;
+    halfW[i] = m.size * (0.1 + 0.18 * specMix * band) * taper * prominenceWidth;
   }
 
-  const base = ctx.globalAlpha * alpha * (0.72 + 0.45 * music.energy) * 0.36;
+  const base = ctx.globalAlpha * alpha * (0.72 + 0.45 * music.energy) * (m.prominent ? 0.62 : 0.36);
   // 每颗流星的配色：冷色随主题主色偏移，尾色按种子在「紫→品红 / 蓝→青→紫 / 粉→玫红」间选
   const cool = mix('#8ef4ff', theme.accent, 0.3);
   const [tailA, tailB] =
@@ -959,7 +976,10 @@ function drawRegularMeteor(
     halo.addColorStop(0.7, rgba(tailB, 0.7));
     halo.addColorStop(1, rgba(tailB, 0));
     ctx.fillStyle = halo;
-    drawGlow(ctx, nx, ny, base * 0.18 * Math.min(1.5, glow), capAngle, REGULAR_POINTS, 2.2, 3);
+    if (m.prominent) {
+      drawGlow(ctx, nx, ny, base * 0.24 * Math.min(1.5, glow), capAngle, REGULAR_POINTS, 3.2, 4);
+    }
+    drawGlow(ctx, nx, ny, base * 0.2 * Math.min(1.5, glow), capAngle, REGULAR_POINTS, 2.2, 3);
   }
 
   // —— b. 主体：只在头部一点点是白的，随后尽快走完 青 → 蓝 → 紫 → 品红，尾部透明 ——
@@ -985,7 +1005,7 @@ function drawRegularMeteor(
   core.addColorStop(0.4, rgba('#eafcff', base * 0.2));
   core.addColorStop(1, rgba(cool, 0));
   ctx.strokeStyle = core;
-  strokeTrail(ctx, 0, coreEnd, nx, ny, 0, m.size * 0.18);
+  strokeTrail(ctx, 0, coreEnd, nx, ny, 0, m.size * (m.prominent ? 0.22 : 0.18));
 
   // —— d. 光丝：主体内几条错落的彩色细线，叠出参考图那种多股拖尾的质感 ——
   const filaments = 1;
@@ -1003,11 +1023,16 @@ function drawRegularMeteor(
     strokeTrail(ctx, from, to, nx, ny, (s1 - 0.5) * 1.2, m.size * (0.14 + 0.2 * s2));
   }
 
-  // —— 普通流星没有独立亮核，只有细小的冷色头点 ——
-  ctx.globalAlpha = base * 0.7;
-  ctx.fillStyle = cool;
+  // —— 普通流星没有主彗星式白核；大型个体有更清楚的冷色头光，但仍没有烟花和分叉 ——
+  if (m.prominent && glow > 0) {
+    const gs = m.size * (3.1 + 0.7 * music.low) * Math.min(1.5, glow);
+    ctx.globalAlpha = base * 0.48;
+    ctx.drawImage(glowSprite(cool), pose.headX - gs / 2, pose.headY - gs / 2, gs, gs);
+  }
+  ctx.globalAlpha = base * (m.prominent ? 0.94 : 0.7);
+  ctx.fillStyle = m.prominent ? '#c5f6ff' : cool;
   ctx.beginPath();
-  ctx.arc(pose.headX, pose.headY, m.size * 0.1, 0, TAU);
+  ctx.arc(pose.headX, pose.headY, m.size * (m.prominent ? 0.18 : 0.1), 0, TAU);
   ctx.fill();
 
   ctx.restore();
@@ -1032,6 +1057,55 @@ function drawHorizonGlow(ctx: CanvasRenderingContext2D, f: MeteorSceneFrame, low
   ctx.fillStyle = g;
   ctx.fillRect(0, y - h * 0.25, W, h * 1.25);
   ctx.globalAlpha = base;
+  ctx.restore();
+}
+
+// ─────────────────────────── 落地局部闪光 ───────────────────────────
+
+/** 长航程流星抵达地平线时照亮附近云带与地面；径向 / 水平衰减，绝不整幅提亮。 */
+function drawImpactFlashes(ctx: CanvasRenderingContext2D, f: MeteorSceneFrame, low: number): void {
+  const intensity = f.scene.flash;
+  if (intensity <= 0) return;
+  const { W, S, tc } = f;
+  const horizonY = meteorHorizonY(simContext);
+  const base = ctx.globalAlpha;
+  ctx.save();
+  ctx.globalCompositeOperation = 'lighter';
+  for (const m of meteorBuf) {
+    if (m.tier === 'micro' || !Number.isFinite(m.impactTime)) continue;
+    const age = tc - m.impactTime;
+    if (age < 0 || age > IMPACT_FLASH_LIFE) continue;
+    const strength = m.tier === 'hero' ? 1 : Math.max(0.38, m.strength);
+    const a = sampleImpactFlash(age, strength, low, intensity);
+    if (a <= 0.002) continue;
+    meteorPose(m, m.impactTime, simContext, impactPose);
+    const x = impactPose.headX;
+    if (x < -S * 0.25 || x > W + S * 0.25) continue;
+    const radius = S * (0.19 + 0.13 * strength) * (m.tier === 'hero' ? 1.25 : 1);
+
+    // 横向宽、纵向窄的光域贴着地面扩散，中心暖白，外围只留少量粉紫反光。
+    ctx.save();
+    ctx.translate(x, horizonY);
+    ctx.scale(1, 0.36);
+    const glow = ctx.createRadialGradient(0, 0, 0, 0, 0, radius);
+    glow.addColorStop(0, rgba('#fff0d2', 0.48));
+    glow.addColorStop(0.2, rgba('#ffc1cf', 0.3));
+    glow.addColorStop(0.55, rgba('#a18cff', 0.1));
+    glow.addColorStop(1, rgba('#8174ff', 0));
+    ctx.globalAlpha = base * a;
+    ctx.fillStyle = glow;
+    ctx.fillRect(-radius, -radius, radius * 2, radius * 2);
+    ctx.restore();
+
+    // 很短的水平反光让光像落在地平线 / 地面上，而不是悬浮的圆形光球。
+    const line = ctx.createLinearGradient(x - radius, horizonY, x + radius, horizonY);
+    line.addColorStop(0, rgba('#c7a5ff', 0));
+    line.addColorStop(0.5, rgba('#ffe2cb', 0.32));
+    line.addColorStop(1, rgba('#c7a5ff', 0));
+    ctx.globalAlpha = base * a * 0.72;
+    ctx.fillStyle = line;
+    ctx.fillRect(x - radius, horizonY - S * 0.005, radius * 2, S * 0.01);
+  }
   ctx.restore();
 }
 
@@ -1080,6 +1154,7 @@ export function drawMeteorScene(ctx: CanvasRenderingContext2D, f: MeteorSceneFra
   simContext.S = f.S;
   simContext.level = music.level;
   collectMeteors(meteorBuf, simContext);
+  drawImpactFlashes(ctx, f, music.low);
 
   // 明确的遮挡层级：大量微流星垫底，中景其次，主彗星最后。
   for (let tier = 0; tier < 3; tier++) {
