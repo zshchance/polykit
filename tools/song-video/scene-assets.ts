@@ -63,8 +63,8 @@ export interface BuiltinSceneAsset {
  *   bg-starry-dusk.landscape.jpg / bg-starry-dusk.portrait.jpg / bg-starry-dusk.thumb.jpg
  *   el-cloud-bank.jpg / el-cloud-bank.thumb.png
  * 图片由本机 media-box 生成：v001 元素使用 Krea 2，v002 横 / 竖深星云带背景使用
- * Qwen-Image 2.1；v003 主彗星黑底光焰也使用 Qwen。提示词、种子与任务记录见
- * .zcode/scene-gen。背景不画流星——流星由程序按音乐实时驱动。
+ * Qwen-Image 2.1。提示词、种子与任务记录见 .zcode/scene-gen。
+ * 背景不画流星——流星、流动尾焰与伴随烟花全部由程序按音乐实时驱动。
  */
 const sceneFiles = import.meta.glob<string>('./assets/scene/*', {
   eager: true,
@@ -630,7 +630,6 @@ export async function deleteSceneAsset(id: string): Promise<boolean> {
 
 /** key：素材 id（svimg:…）或内置 `b:<id>:<横|竖>` */
 const IMAGE_CACHE = new Map<string, Promise<LoadedSceneImage | null>>();
-let heroCometPromise: Promise<LoadedSceneImage | null> | null = null;
 
 function decodeUrl(url: string): Promise<HTMLCanvasElement | null> {
   return new Promise((resolve) => {
@@ -648,10 +647,8 @@ function decodeUrl(url: string): Promise<HTMLCanvasElement | null> {
 
 /** 素材删除 / 覆盖后失效缓存 */
 export function invalidateSceneImageCache(id?: string): void {
-  if (id === undefined) {
-    IMAGE_CACHE.clear();
-    heroCometPromise = null;
-  } else IMAGE_CACHE.delete(id);
+  if (id === undefined) IMAGE_CACHE.clear();
+  else IMAGE_CACHE.delete(id);
 }
 
 /**
@@ -690,20 +687,6 @@ async function loadBuiltinImage(id: string, portrait: boolean): Promise<LoadedSc
   }
   const blend: SceneBlend = meta.blend === 'normal' ? 'normal' : 'add';
   return { img: cv, w: cv.width, h: cv.height, blend };
-}
-
-/**
- * 主彗星专用的黑底光焰（不是用户可选元素，也不进入场景样式元素列表）。
- * 由渲染层按实际头尾向量旋转缩放；加载失败时程序尾焰回退。
- */
-export function loadHeroCometImage(): Promise<LoadedSceneImage | null> {
-  if (heroCometPromise) return heroCometPromise;
-  const url = urlsOf('hero-comet').landscape;
-  if (!url) return Promise.resolve(null);
-  heroCometPromise = decodeUrl(url).then((cv) =>
-    cv ? { img: cv, w: cv.width, h: cv.height, blend: 'add' } : null,
-  );
-  return heroCometPromise;
 }
 
 async function loadStoredImage(id: string): Promise<LoadedSceneImage | null> {

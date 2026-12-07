@@ -133,8 +133,6 @@ export type CustomActorDraw = (frame: CustomActorFrame) => boolean;
  */
 export interface SceneImages {
   background: ImageAsset | null;
-  /** 主彗星黑底光焰；缺省时回退程序尾焰 */
-  hero?: ImageAsset | null;
   /** 与 opts.scene.elements 同序；载入失败的元素不进列表（anchor 随身携带，不靠下标配对） */
   elements: Array<{
     img: CanvasImageSource;

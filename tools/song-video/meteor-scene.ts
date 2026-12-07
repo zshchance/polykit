@@ -12,11 +12,19 @@
  *   高频  → 拖尾垂直颤动（抖动）、星星闪烁
  *   频段  → 微流星诞生概率、主彗星光丝亮度与拖尾各段粗细
  *
- * 三层绘制：微流星只画短光痕；中景用少量几何辉光；主彗星用千问黑底光焰，
- * 按真实头尾向量旋转缩放。后者有缓存纹理与程序回退，不用大面积 shadowBlur。
+ * 三层绘制：微流星只画短光痕；中景用少量几何辉光；主彗星不使用固定尾图，
+ * 由连续光丝、沿尾部行进的亮段、开合分叉和伴随星芒烟花组成。每颗有独立的
+ * 生长、流散与闪烁节奏；全部只由时间、种子和音频决定，不用大面积 shadowBlur。
  */
 
 import { idleEnergy, sampleCurve, sampleFeatureBand, type AudioFeatures } from './audio-features';
+import {
+  sampleHeroFirework,
+  sampleHeroFlame,
+  type HeroFireworkSample,
+  type HeroFlameSample,
+  type HeroFlameState,
+} from './meteor-flame';
 import {
   collectMeteors,
   hash01,
@@ -53,6 +61,17 @@ const clamp01 = (v: number): number => (v < 0 ? 0 : v > 1 ? 1 : v);
 const centerX = new Float32Array(TRAIL_POINTS);
 const centerY = new Float32Array(TRAIL_POINTS);
 const halfW = new Float32Array(TRAIL_POINTS);
+const flameBrightness = new Float32Array(TRAIL_POINTS);
+const flameState: HeroFlameState = {
+  time: 0,
+  seed: 0,
+  variant: 0,
+  energy: 0,
+  high: 0,
+  band: 0,
+  spectrum: 0,
+};
+const flameSample: HeroFlameSample = { offset: 0, width: 1, brightness: 1, surge: 0 };
 const meteorBuf: Meteor[] = [];
 const pose: MeteorPose = {
   headX: 0,
@@ -141,6 +160,29 @@ function glowSprite(color: string): HTMLCanvasElement {
       c.fillRect(0, 0, 64, 64);
     }
     GLOW_SPRITES.set(color, cv);
+  }
+  return cv;
+}
+
+/** 无白核的彩色光雾；只缓存量化后的有限配色，连续播放不会无限积累。 */
+const MIST_SPRITES = new Map<string, HTMLCanvasElement>();
+function mistSprite(color: string): HTMLCanvasElement {
+  let cv = MIST_SPRITES.get(color);
+  if (!cv) {
+    cv = document.createElement('canvas');
+    cv.width = 64;
+    cv.height = 64;
+    const c = cv.getContext('2d');
+    if (c) {
+      const g = c.createRadialGradient(32, 32, 0, 32, 32, 32);
+      g.addColorStop(0, rgba(color, 0.52));
+      g.addColorStop(0.32, rgba(color, 0.28));
+      g.addColorStop(0.72, rgba(color, 0.06));
+      g.addColorStop(1, rgba(color, 0));
+      c.fillStyle = g;
+      c.fillRect(0, 0, 64, 64);
+    }
+    MIST_SPRITES.set(color, cv);
   }
   return cv;
 }
@@ -428,83 +470,169 @@ function drawGlow(
   let prev = spread;
   for (let n = 1; n <= layers; n++) {
     const u = spread - ((spread - 1) * n) / layers;
-    ctx.globalAlpha = peak * (glowCum(prev, spread) - glowCum(u, spread));
+    ctx.globalAlpha = peak * (glowCum(u, spread) - glowCum(prev, spread));
     fillTrailBand(ctx, nx, ny, u, capAngle, points);
     prev = u;
   }
 }
 
-const HERO_TEXTURES = new Map<CanvasImageSource, { cv: HTMLCanvasElement; width: number }>();
+const HERO_STRANDS = 10;
+const HERO_FLOW = 7;
+const LASER_COLORS = ['#62efff', '#4d8fff', '#8b63ff', '#ed55dc', '#ff86c8', '#ffd0e9'];
+const fireworkSample: HeroFireworkSample = {
+  cycle: 0,
+  age: 0,
+  life: 1,
+  q: 0,
+  side: 1,
+  strength: 1,
+};
 
-/** 缓存目标尺寸的整数倍纹理；每帧只做轻微形变，不重复缩小 1600px 原图。 */
-function heroTexture(img: CanvasImageSource, w: number, h: number, len: number) {
-  const width = Math.max(64, 2 ** Math.ceil(Math.log2(Math.max(64, len * 1.8))));
-  let cached = HERO_TEXTURES.get(img);
-  if (!cached || cached.width !== width) {
-    const cv = document.createElement('canvas');
-    cv.width = width;
-    cv.height = Math.max(1, Math.round((width * h) / w));
-    const c = cv.getContext('2d');
-    if (!c) return null;
-    c.imageSmoothingEnabled = true;
-    c.imageSmoothingQuality = 'high';
-    c.drawImage(img, 0, 0, cv.width, cv.height);
-    cached = { cv, width };
-    HERO_TEXTURES.set(img, cached);
-  }
-  return cached.cv;
+/** 激光色沿每条光丝缓慢流转；不同光丝不会同时换成同一种颜色。 */
+function laserColor(m: Meteor, k: number, tc: number, steps = 32): string {
+  const p =
+    (m.seed * 5 + k * 0.73 + tc * (0.13 + hash01(m.key + k, 151.3) * 0.09)) % LASER_COLORS.length;
+  const i = Math.floor(p);
+  const t = steps > 0 ? Math.round((p - i) * steps) / steps : p - i;
+  return mix(LASER_COLORS[i]!, LASER_COLORS[(i + 1) % LASER_COLORS.length]!, t);
 }
 
-/** 千问黑底光焰：按真实头尾向量对齐，只给主彗星用；音乐继续控制形变与透明度。 */
-function drawHeroSprite(
+/**
+ * 一条有生命的火舌：固定的是身份，不是轮廓。扇形开合、行波、长度与亮度均随时间变化。
+ * 高亮流段还会把 from/to 推向尾梢，让光像火焰一样真的沿尾部流动。
+ */
+function strokeHeroStrand(
   ctx: CanvasRenderingContext2D,
   m: Meteor,
-  f: MeteorSceneFrame,
-  audioT: number | null,
   music: MusicState,
+  k: number,
+  count: number,
+  fromQ: number,
+  toQ: number,
+  nx: number,
+  ny: number,
+): void {
+  const from = Math.max(1, Math.floor(fromQ * (TRAIL_POINTS - 1)));
+  const to = Math.min(TRAIL_POINTS - 1, Math.ceil(toQ * (TRAIL_POINTS - 1)));
+  if (to - from < 2) return;
+  const u1 = hash01(k + m.key * 13, 31.7);
+  const u2 = hash01(k + m.key * 13, 41.1);
+  const phase = u1 * TAU + m.seed * 4.3;
+  const lane = (k - (count - 1) / 2) / Math.max(1, count - 1);
+  ctx.beginPath();
+  for (let i = from; i <= to; i++) {
+    const q = i / (TRAIL_POINTS - 1);
+    const opening =
+      0.68 + 0.32 * Math.sin(flameState.time * (1.8 + u2 * 1.4) - q * (6 + u1 * 5) + phase);
+    const fan = lane * m.size * (1.1 + 7.2 * q) * Math.pow(q, 0.9) * opening;
+    const wave =
+      m.size *
+      (0.28 + 0.42 * music.high) *
+      Math.pow(q, 0.95) *
+      (0.58 * Math.sin(q * (9 + u1 * 9) - flameState.time * (3.4 + u2 * 2.2) + phase) +
+        0.28 * Math.sin(q * (21 + u2 * 8) - flameState.time * (6.2 + music.high * 3) - phase) +
+        0.14 * Math.sin(q * 37 + flameState.time * 4.1 + u2 * TAU));
+    const x = centerX[i]! + nx * (fan + wave);
+    const y = centerY[i]! + ny * (fan + wave);
+    if (i === from) ctx.moveTo(x, y);
+    else ctx.lineTo(x, y);
+  }
+  ctx.stroke();
+}
+
+/** 四芒闪点只出现在烟火绽放与少量碎光上，不给所有流星套同一种星芒。 */
+function strokeSpark(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  r: number,
+  tx: number,
+  ty: number,
+  nx: number,
+  ny: number,
+): void {
+  ctx.beginPath();
+  ctx.moveTo(x - tx * r, y - ty * r);
+  ctx.lineTo(x + tx * r, y + ty * r);
+  ctx.moveTo(x - nx * r * 0.7, y - ny * r * 0.7);
+  ctx.lineTo(x + nx * r * 0.7, y + ny * r * 0.7);
+  ctx.stroke();
+}
+
+/** 尾侧伴随烟花：先闪出星芒，再把彩色光丝抛向尾后；扩散、下坠、熄灭都是纯时间函数。 */
+function drawHeroFireworks(
+  ctx: CanvasRenderingContext2D,
+  m: Meteor,
+  glow: number,
+  base: number,
+  nx: number,
+  ny: number,
   vx: number,
   vy: number,
   len: number,
 ): void {
-  const sprite = f.images?.hero;
-  if (!sprite) return;
-  const texture = heroTexture(sprite.img, sprite.w, sprite.h, len);
-  if (!texture) return;
-  const w = texture.width;
-  const h = texture.height;
-  // 原图头 / 尾参考点（归一化）：头部在白青亮核，尾部取光焰主方向而非最远碎光。
-  const hx = w * 0.259;
-  const hy = h * 0.713;
-  const sx = w * 0.88 - hx;
-  const sy = h * 0.27 - hy;
-  const sourceAngle = Math.atan2(sy, sx);
-  const sourceLength = Math.hypot(sx, sy);
-  const scale = len / sourceLength;
-  const bandCount = f.features?.bandCount ?? 24;
-  const band = Math.min(bandCount - 1, Math.floor(m.seed * bandCount));
-  const spectral =
-    f.features && audioT !== null && audioT >= 0 && audioT <= f.features.duration
-      ? sampleFeatureBand(f.features, audioT, band)
-      : idleEnergy(f.tc);
-  const jitter =
-    f.scene.jitter *
-    (0.012 * music.high * Math.sin(f.tc * 37 + m.seed * TAU) +
-      0.005 * Math.sin(f.tc * 2.1 + m.seed * 9));
-  const base =
-    ctx.globalAlpha *
-    pose.alpha *
-    (0.78 + 0.28 * music.energy + 0.12 * f.scene.spectrum * spectral);
-
+  const tx = vx / len;
+  const ty = vy / len;
   ctx.save();
   ctx.globalCompositeOperation = 'lighter';
-  ctx.globalAlpha = Math.min(1, base);
-  ctx.translate(pose.headX, pose.headY);
-  ctx.rotate(Math.atan2(vy, vx) - sourceAngle + jitter);
-  ctx.scale(
-    scale * (1 + 0.05 * music.low),
-    scale * (0.9 + 0.18 * music.high + 0.12 * f.scene.spectrum * spectral),
-  );
-  ctx.drawImage(texture, -hx, -hy, w, h);
+  ctx.lineCap = 'round';
+  for (let channel = 0; channel < 2; channel++) {
+    if (!sampleHeroFirework(flameState, m.birth, channel, fireworkSample)) continue;
+    const b = fireworkSample;
+    const idx = Math.min(TRAIL_POINTS - 1, Math.floor(b.q * (TRAIL_POINTS - 1)));
+    const originX = centerX[idx]! + nx * b.side * m.size * b.q * 0.7;
+    const originY = centerY[idx]! + ny * b.side * m.size * b.q * 0.7;
+    const life = clamp01(b.age / b.life);
+    const ease = 1 - (1 - life) * (1 - life);
+    const fade = Math.pow(1 - life, 1.35) * b.strength;
+    const color = laserColor(m, b.cycle + channel * 3, flameState.time, 8);
+    const eventKey = m.key * 31 + b.cycle * 17 + channel * 701;
+
+    // 短促白金星芒是「绽放」，随后让位给飞散的彩色光线，不长期挂着固定十字星。
+    const flash = clamp01(1 - life / 0.34);
+    if (flash > 0) {
+      if (glow > 0) {
+        const gs = m.size * (3 + 5 * flash) * flameBrightness[idx]!;
+        ctx.globalAlpha = base * flash * 0.48;
+        ctx.drawImage(glowSprite(color), originX - gs / 2, originY - gs / 2, gs, gs);
+      }
+      ctx.strokeStyle = '#fff7e6';
+      ctx.lineWidth = Math.max(0.6, m.size * 0.055);
+      ctx.globalAlpha = base * flash * 0.9;
+      strokeSpark(ctx, originX, originY, m.size * (1.5 + 3 * flash), tx, ty, nx, ny);
+    }
+
+    for (let j = 0; j < 11; j++) {
+      const u1 = hash01(eventKey + j, 181.1);
+      const u2 = hash01(eventKey + j, 191.7);
+      const u3 = hash01(eventKey + j, 197.3);
+      const back = 0.2 + u1 * 1.1;
+      const lateral = (u2 - 0.5) * 2.1 + b.side * 0.3;
+      const norm = Math.hypot(back, lateral);
+      const dx = (tx * back + nx * lateral) / norm;
+      const dy = (ty * back + ny * lateral) / norm;
+      const radius = m.size * (1.8 + 10.5 * ease) * (0.38 + 0.72 * u3);
+      const start = radius * (0.36 + 0.3 * u1);
+      const drift = m.size * life * life * (0.7 + u2);
+      const x0 = originX + dx * start;
+      const y0 = originY + dy * start + drift;
+      const x1 = originX + dx * radius;
+      const y1 = originY + dy * radius + drift;
+      ctx.strokeStyle = j % 5 === 0 ? '#fff2cf' : j % 3 === 0 ? '#7df3ff' : color;
+      ctx.lineWidth = Math.max(0.45, m.size * (0.025 + 0.045 * u2) * (1 - life * 0.5));
+      ctx.globalAlpha = base * fade * (0.42 + 0.5 * u1);
+      ctx.beginPath();
+      ctx.moveTo(x0, y0);
+      ctx.lineTo(x1, y1);
+      ctx.stroke();
+      if (j % 4 === 0 && life < 0.72) {
+        ctx.strokeStyle = j % 8 === 0 ? '#fff8e9' : color;
+        ctx.lineWidth = Math.max(0.45, m.size * 0.035);
+        ctx.globalAlpha = base * fade * (1 - life / 0.72) * 0.9;
+        strokeSpark(ctx, x1, y1, m.size * (0.35 + 0.55 * u3), tx, ty, nx, ny);
+      }
+    }
+  }
   ctx.restore();
 }
 
@@ -523,26 +651,37 @@ function drawHeroMeteor(
   if (len < 2) return;
   const nx = -vy / len;
   const ny = vx / len;
-  if (f.images?.hero && scene.glow > 0) {
-    drawHeroSprite(ctx, m, f, audioT, music, vx, vy, len);
-    return;
-  }
   const capAngle = Math.atan2(-vy, -vx);
   const bandCount = f.features?.bandCount ?? 24;
   const specMix = scene.spectrum * (0.7 + 0.5 * m.strength);
-  const jitterAmp = S * 0.0035 * scene.jitter * (0.25 + 0.75 * music.high);
+  const jitterAmp = S * 0.0025 * scene.jitter * (0.25 + 0.75 * music.high);
+  const variant = hash01(m.key, 143.7);
+  flameState.time = tc;
+  flameState.seed = m.seed;
+  flameState.variant = variant;
+  flameState.energy = music.energy;
+  flameState.high = music.high;
+  flameState.spectrum = scene.spectrum;
 
   for (let i = 0; i < TRAIL_POINTS; i++) {
     const q = i / (TRAIL_POINTS - 1);
-    const off =
-      jitterAmp * Math.pow(q, 1.6) * Math.sin(tc * 31 + q * 8 + m.seed * TAU) +
-      S * 0.004 * scene.jitter * q * q * Math.sin(tc * 1.7 + m.seed * 9.1);
-    centerX[i] = pose.headX + vx * q + nx * off;
-    centerY[i] = pose.headY + vy * q + ny * off;
     const band = trailBand(f, audioT, q, q * (bandCount - 1));
-    // 只让频段轻微呼吸轮廓；明显的频谱响应放在光丝亮度，避免尾焰变成波浪边香肠。
+    flameState.band = band;
+    sampleHeroFlame(q, flameState, flameSample);
+    const off =
+      m.size * (1.7 + variant * 1.6) * flameSample.offset +
+      jitterAmp * Math.pow(q, 1.6) * Math.sin(tc * 31 + q * 8 + m.seed * TAU) +
+      S * 0.002 * scene.jitter * q * q * Math.sin(tc * 1.7 + m.seed * 9.1);
+    const along = len * flameSample.surge;
+    centerX[i] = pose.headX + vx * q + (vx / len) * along + nx * off;
+    centerY[i] = pose.headY + vy * q + (vy / len) * along + ny * off;
+    flameBrightness[i] = flameSample.brightness;
+    // 光雾只提供柔和底色；清晰可辨的形态全部由下面持续流动的光丝生成。
     const plume = Math.pow(Math.sin(Math.PI * q), 0.82) * (0.65 + 0.35 * q);
-    halfW[i] = m.size * (0.07 * Math.exp(-q * 18) + (0.09 + 0.12 * specMix * band) * plume);
+    halfW[i] =
+      m.size *
+      (0.08 * Math.exp(-q * 18) + (0.13 + 0.2 * specMix * band) * plume) *
+      flameSample.width;
   }
 
   const base = ctx.globalAlpha * pose.alpha * (0.82 + 0.35 * music.energy);
@@ -565,8 +704,29 @@ function drawHeroMeteor(
     halo.addColorStop(0.92, rgba(tailB, 0.42));
     halo.addColorStop(1, rgba(tailB, 0));
     ctx.fillStyle = halo;
-    drawGlow(ctx, nx, ny, base * 0.3 * Math.min(1.5, scene.glow), capAngle, TRAIL_POINTS, 9.2, 18);
-    drawGlow(ctx, nx, ny, base * 0.38 * Math.min(1.5, scene.glow), capAngle, TRAIL_POINTS, 3.2, 8);
+    drawGlow(ctx, nx, ny, base * 0.38 * Math.min(1.5, scene.glow), capAngle, TRAIL_POINTS, 7.4, 12);
+    drawGlow(ctx, nx, ny, base * 0.52 * Math.min(1.5, scene.glow), capAngle, TRAIL_POINTS, 2.8, 6);
+
+    // 四团无白核光雾沿尾部行进、鼓起并消散；给火舌体积，但不覆盖线条细节。
+    for (let k = 0; k < 4; k++) {
+      const u1 = hash01(m.key + k * 7, 161.3);
+      const u2 = hash01(m.key + k * 7, 171.7);
+      const travel = (tc * (0.1 + 0.07 * u1 + 0.04 * music.energy) + u2) % 1;
+      const q = 0.08 + 0.88 * travel;
+      const idx = Math.min(TRAIL_POINTS - 1, Math.floor(q * (TRAIL_POINTS - 1)));
+      const envelope = Math.pow(Math.sin(Math.PI * travel), 0.8);
+      const drift = m.size * Math.sin(tc * (1.7 + u2) - q * 8 + u1 * TAU) * q * 1.4;
+      const size = m.size * (5.5 + 5 * u2) * (0.72 + 0.28 * music.low) * envelope;
+      const color = laserColor(m, k + 31, tc, 8);
+      ctx.globalAlpha = base * envelope * 0.24 * scene.glow;
+      ctx.drawImage(
+        mistSprite(color),
+        centerX[idx]! + nx * drift - size / 2,
+        centerY[idx]! + ny * drift - size / 2,
+        size,
+        size,
+      );
+    }
   }
 
   // 默认主体由两层柔光构成，没有硬边实体带；关闭辉光时才退回这条实体轮廓。
@@ -595,63 +755,78 @@ function drawHeroMeteor(
   ctx.globalAlpha = 1;
   strokeTrail(ctx, 0, Math.floor(TRAIL_POINTS * 0.18), nx, ny, 0, m.size * 0.1);
 
-  // 彩色主光丝用正常混合保住饱和度；若全部加色，深蓝天空上也会很快叠成白色。
+  // 十条连续火舌负责主体；长度、扇形开合与颜色都在时间中生长，而非复用尾图。
   ctx.globalCompositeOperation = 'source-over';
-  const heroFilaments = ['#3c9dff', '#7145f5', '#ef36bd', '#ff70c5', '#55e6f5', '#9b5cff'];
-  const filaments = 6;
-  for (let k = 0; k < filaments; k++) {
+  for (let k = 0; k < HERO_STRANDS; k++) {
     const u1 = hash01(k + m.key * 13, 31.7);
     const u2 = hash01(k + m.key * 13, 41.1);
-    const from = Math.floor((0.015 + 0.045 * u1) * (TRAIL_POINTS - 1));
-    const to = Math.max(from + 3, Math.floor((0.7 + 0.3 * u2) * (TRAIL_POINTS - 1)));
-    const color = heroFilaments[(k + Math.floor(m.seed * 5)) % heroFilaments.length]!;
+    const color = laserColor(m, k, tc);
     const g = ctx.createLinearGradient(pose.headX, pose.headY, pose.tailX, pose.tailY);
-    g.addColorStop(0, rgba(cool, 0.9));
-    g.addColorStop(0.22, rgba(color, 0.8));
-    g.addColorStop(0.72, rgba(color, 0.5));
-    g.addColorStop(1, rgba(color, 0));
+    g.addColorStop(0, rgba(cool, 0.72));
+    g.addColorStop(0.16 + 0.08 * u1, rgba(color, 0.95));
+    g.addColorStop(0.62, rgba(color, 0.64));
+    g.addColorStop(1, rgba(tailB, 0));
     ctx.strokeStyle = g;
-    ctx.lineWidth = Math.max(0.55, m.size * (0.035 + 0.055 * u2));
-    const bandQ = 0.24 + 0.07 * k;
+    ctx.lineWidth = Math.max(0.5, m.size * (0.04 + 0.065 * u2));
+    const bandQ = 0.16 + 0.065 * k;
     const bandEnergy =
       scene.spectrum === 0 ? 0.5 : trailBand(f, audioT, bandQ, bandQ * (bandCount - 1));
-    ctx.globalAlpha = base * (0.2 + 0.5 * bandEnergy) * (0.7 + 0.3 * u1);
-    ctx.beginPath();
-    for (let i = from; i <= to; i++) {
-      const q = i / (TRAIL_POINTS - 1);
-      const fan = (k - (filaments - 1) / 2) * m.size * 1.45 * Math.pow(q, 1.3);
-      const wave = m.size * 0.18 * q * Math.sin(tc * 3.1 + q * 9 + u1 * TAU);
-      const x = centerX[i]! + nx * (fan + wave);
-      const y = centerY[i]! + ny * (fan + wave);
-      if (i === from) ctx.moveTo(x, y);
-      else ctx.lineTo(x, y);
-    }
-    ctx.stroke();
+    ctx.globalAlpha =
+      base * (0.26 + 0.52 * bandEnergy) * (0.76 + 0.24 * Math.sin(tc * (2.7 + u2) - u1 * TAU));
+    const fromQ = 0.012 + 0.035 * u1;
+    const toQ = 0.72 + 0.22 * u2 + 0.06 * Math.sin(tc * (1.3 + u1) + u2 * TAU);
+    strokeHeroStrand(ctx, m, music, k, HERO_STRANDS, fromQ, toQ, nx, ny);
   }
 
-  // 2–4 条从尾焰中段分离的分叉，发散量比主光丝更大、更淡。
+  // 七段高亮火焰从彗核向尾梢行进；首尾正弦包络让亮段自然长出并熄灭。
   ctx.globalCompositeOperation = 'lighter';
-  const branches = 2 + Math.floor(m.seed * 3);
+  for (let k = 0; k < HERO_FLOW; k++) {
+    const u1 = hash01(k + m.key * 23, 51.7);
+    const u2 = hash01(k + m.key * 23, 61.1);
+    const travel = (tc * (0.22 + 0.16 * u1 + 0.08 * music.energy) + u2) % 1;
+    const span = 0.18 + 0.24 * u1;
+    const fromQ = Math.max(0.015, travel - span);
+    const toQ = Math.min(0.995, travel + 0.035);
+    const envelope = Math.pow(Math.sin(Math.PI * travel), 0.65);
+    const color = laserColor(m, k + HERO_STRANDS, tc);
+    ctx.strokeStyle = color;
+    ctx.lineWidth = Math.max(0.55, m.size * (0.055 + 0.07 * u2));
+    ctx.globalAlpha = base * envelope * (0.48 + 0.36 * music.high);
+    strokeHeroStrand(ctx, m, music, k + HERO_STRANDS, HERO_STRANDS + HERO_FLOW, fromQ, toQ, nx, ny);
+  }
+
+  // 3–5 条分叉有自己的开合周期，尾端会像火舌一样抽出、卷回、再散开。
+  ctx.globalCompositeOperation = 'lighter';
+  const branches = 3 + Math.floor(m.seed * 3);
   for (let k = 0; k < branches; k++) {
     const u1 = hash01(k + m.key * 19, 111.3);
     const u2 = hash01(k + m.key * 19, 121.7);
-    const fromQ = 0.18 + 0.38 * u1;
+    const fromQ = 0.16 + 0.38 * u1 + 0.035 * Math.sin(tc * (1.4 + u2) + u1 * TAU);
     const from = Math.floor(fromQ * (TRAIL_POINTS - 1));
-    const to = Math.max(from + 3, Math.floor((0.74 + 0.26 * u2) * (TRAIL_POINTS - 1)));
+    const toQ = 0.72 + 0.25 * u2 + 0.05 * Math.sin(tc * (1.7 + u1) - u2 * TAU);
+    const to = Math.max(from + 3, Math.floor(toQ * (TRAIL_POINTS - 1)));
     const sign = k % 2 === 0 ? 1 : -1;
-    const color = k % 3 === 0 ? '#7df3ff' : k % 3 === 1 ? '#a875ff' : '#ff6fcf';
+    const color = laserColor(m, k + 21, tc);
     const g = ctx.createLinearGradient(pose.headX, pose.headY, pose.tailX, pose.tailY);
     g.addColorStop(0, rgba(color, 0));
     g.addColorStop(Math.min(0.7, fromQ), rgba(color, 0.7));
     g.addColorStop(1, rgba(tailB, 0));
     ctx.strokeStyle = g;
     ctx.lineWidth = Math.max(0.5, m.size * (0.04 + 0.035 * u2));
-    ctx.globalAlpha = base * 0.48;
+    ctx.globalAlpha = base * 0.48 * (0.76 + 0.24 * Math.sin(tc * (2.8 + u1) + u2 * TAU));
     ctx.beginPath();
     for (let i = from; i <= to; i++) {
       const q = i / (TRAIL_POINTS - 1);
       const d = q - fromQ;
-      const spread = sign * m.size * (3.2 + 2.4 * u2) * Math.pow(Math.max(0, d), 1.15);
+      const opening = 0.7 + 0.3 * Math.sin(tc * (2.4 + u1 * 1.8) - q * 8 + u2 * TAU);
+      const lash =
+        m.size *
+        0.55 *
+        Math.max(0, d) *
+        (0.5 + music.high) *
+        Math.sin(q * 14 - tc * (5 + u2) + u1 * TAU);
+      const spread =
+        sign * m.size * (3.2 + 2.4 * u2) * Math.pow(Math.max(0, d), 1.15) * opening + lash;
       const x = centerX[i]! + nx * spread;
       const y = centerY[i]! + ny * spread;
       if (i === from) ctx.moveTo(x, y);
@@ -672,24 +847,27 @@ function drawHeroMeteor(
   ctx.arc(pose.headX, pose.headY, m.size * 0.18, 0, TAU);
   ctx.fill();
 
-  // 少量碎光随尾焰向外扩散，不画整齐的大光珠。
-  for (let j = 0; j < 22; j++) {
+  // 碎光随尾部向后流动并淡出；偶发的小星芒与两条独立烟火时间线相互呼应。
+  for (let j = 0; j < 14; j++) {
     const u1 = hash01(j + m.key * 17, 81.1);
     const u2 = hash01(j + m.key * 17, 91.7);
     const u3 = hash01(j + m.key * 17, 97.3);
     const life = (tc * (0.35 + 0.5 * u1) + u2) % 1;
     const q = 0.12 + 0.78 * life;
     const idx = Math.min(TRAIL_POINTS - 1, Math.floor(q * (TRAIL_POINTS - 1)));
-    const lateral = (u3 - 0.5) * m.size * 8 * Math.pow(q, 1.25);
+    const lateral =
+      (u3 - 0.5) * m.size * 8 * Math.pow(q, 1.25) +
+      m.size * 0.35 * Math.sin(tc * (2 + u2) - q * 9 + u3 * TAU);
     const x = centerX[idx]! + nx * lateral;
     const y = centerY[idx]! + ny * lateral;
     const r = Math.max(0.35, m.size * (0.035 + 0.055 * u1) * (1 - life));
-    ctx.globalAlpha = base * (1 - life) * 0.6;
+    ctx.globalAlpha = base * Math.pow(Math.sin(Math.PI * life), 0.65) * 0.52;
     ctx.fillStyle = j % 5 === 0 ? '#e8ffff' : j % 3 === 0 ? tailA : tailB;
     ctx.beginPath();
     ctx.arc(x, y, r, 0, TAU);
     ctx.fill();
   }
+  drawHeroFireworks(ctx, m, scene.glow, base, nx, ny, vx, vy, len);
   ctx.restore();
 }
 

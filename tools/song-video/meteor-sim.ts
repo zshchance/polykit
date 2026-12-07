@@ -264,7 +264,7 @@ function spawnMeteor(
   const size = micro
     ? S * (0.0009 + u8 * 0.0014)
     : hero
-      ? S * (0.01 + u8 * 0.006) * (0.9 + 0.2 * strength)
+      ? S * (0.012 + u8 * 0.007) * (0.9 + 0.2 * strength)
       : S * (0.0035 + u8 * 0.003) * (0.85 + 0.3 * strength);
   return {
     key,

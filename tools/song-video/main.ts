@@ -25,7 +25,6 @@ import {
   deleteSceneAsset,
   invalidateSceneImageCache,
   listSceneAssets,
-  loadHeroCometImage,
   loadSceneImage,
   prepareSceneBackground,
   prepareSceneElement,
@@ -480,9 +479,8 @@ function render(): void {
     const a = getAspect(opts.aspect);
     const portrait = a.h > a.w;
     const sc = opts.scene;
-    const [bg, hero, ...loaded] = await Promise.all([
+    const [bg, ...loaded] = await Promise.all([
       sc.background && !bgAsset ? loadSceneImage(sc.background, portrait) : Promise.resolve(null),
-      loadHeroCometImage(),
       ...sc.elements.map((el) => loadSceneImage(el, portrait)),
     ]);
     if (token !== sceneAssetToken) return; // 已有更新的解析请求，丢弃本次结果
@@ -499,7 +497,7 @@ function render(): void {
         });
       }
     });
-    sceneImages = { background: bg, hero, elements };
+    sceneImages = { background: bg, elements };
     drawStaticFrame();
   }
 
